@@ -1,0 +1,25 @@
+{
+  "name":"tomato-delivery",
+  "version":"1.0.0",
+  "private":true,
+  "type":"module",
+  "engines":{"node":">=24.0.0"},
+  "scripts":{
+    "dev":"node scripts/dev.mjs",
+    "build":"vite build --config frontend/vite.config.js",
+    "start":"node --env-file-if-exists=.env server/index.js",
+    "test":"node --test --test-concurrency=1 tests/*.test.js",
+    "simulate":"node --env-file-if-exists=.env scripts/simulator.js"
+  },
+  "dependencies":{
+    "express":"^5.2.1",
+    "jsonwebtoken":"^9.0.3",
+    "zod":"^4.3.6",
+    "swagger-ui-express":"^5.0.1",
+    "react":"^19.2.4",
+    "react-dom":"^19.2.4",
+    "leaflet":"^1.9.4",
+    "lucide-react":"^0.468.0"
+  },
+  "devDependencies":{"vite":"^7.3.1","@vitejs/plugin-react":"^5.1.2"}
+}
