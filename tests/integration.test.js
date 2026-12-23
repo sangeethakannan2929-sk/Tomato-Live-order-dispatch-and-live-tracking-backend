@@ -63,6 +63,33 @@ test('exact actor hook, JWT isolation, request validation, idempotent creation a
   assert.equal((await f.status(order,a.customers[0],'CANCELLED')).status,200);
   assert.equal((await f.status(order,a.restaurants[0],'ACCEPTED')).status,409);
 });
+test('CORS allows configured frontend origins and answers preflight requests',async t=>{
+  const allowedOrigin='https://tomato.example';
+  const f=await fixture(t,{corsOrigins:[allowedOrigin]});
+  const preflight=await fetch(f.base+'/api/auth/login',{
+    method:'OPTIONS',
+    headers:{
+      Origin:allowedOrigin,
+      'Access-Control-Request-Method':'POST',
+      'Access-Control-Request-Headers':'authorization,content-type'
+    }
+  });
+  assert.equal(preflight.status,204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'),allowedOrigin);
+  assert.match(preflight.headers.get('access-control-allow-headers'),/Authorization/i);
+  const rejected=await fetch(f.base+'/api/auth/login',{
+    method:'OPTIONS',
+    headers:{Origin:'https://untrusted.example','Access-Control-Request-Method':'POST'}
+  });
+  assert.equal(rejected.status,403);
+  assert.equal(rejected.headers.get('access-control-allow-origin'),null);
+  const request=await fetch(f.base+'/api/auth/login',{
+    method:'POST',
+    headers:{Origin:allowedOrigin,'Content-Type':'application/json'},
+    body:JSON.stringify({email:'missing@example.com',password:'incorrect-password'})
+  });
+  assert.equal(request.headers.get('access-control-allow-origin'),allowedOrigin);
+});
 test('raw HMAC signature, timestamp, amount and replay rejection',async t=>{
   const f=await fixture(t);const a=await f.actors();const order=await f.create(a);
   assert.equal((await f.payment(order,randomUUID(),249,undefined,'forged')).status,401);

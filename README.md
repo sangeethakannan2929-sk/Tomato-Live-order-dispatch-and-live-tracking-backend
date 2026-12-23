@@ -182,10 +182,24 @@ Simulator defaults to 200 orders and 100 riders. Run against a dedicated running
 
 Use one always-on server/container instance with writable persistent disk. This design is intentionally **single-primary SQLite**. It is not suitable for serverless ephemeral storage or independently replicated databases. A provider such as Railway/Render with suitable persistent volume and sufficient uptime can host the Dockerfile; check provider configuration and pricing before selecting it. Do not rely on a service that sleeps longer than offer TTL or drops SSE. Host must remain up through Jan 31.
 
-1. Create a new public GitHub repository after the brief unlocks and push contents (do not commit .env). Instructions in START_HERE.md.
-2. Connect that repository to your container hosting service, choose Dockerfile build and one instance.
-3. Mount a persistent writable volume at `/data` (ensure the app's non-root node user has write permission). Set `DB_PATH=/data/tomato.sqlite`.
-4. Set environment variables:
+For Render, the root-level `render.yaml` is a Blueprint for a single paid Docker web service. It selects the smallest always-on compute plan, one instance, a 1 GB persistent disk at `/data`, and `/healthz` as the health check. It generates `JWT_SECRET` and prompts for a private admin email and password. Review the provider's current pricing before creating the Blueprint; this file does not create or deploy any resources by itself.
+
+### Vercel frontend with Railway backend
+
+Vercel can host the static Vite frontend, but not this always-on SQLite/dispatch/SSE backend. The root-level `vercel.json` configures the repository-root Vite build and its `frontend/dist` output. Railway can build the backend from the existing root `Dockerfile`.
+
+1. Deploy the repository to Railway using the root `Dockerfile`. Configure `/healthz` as the health check. Add one persistent volume mounted at `/data`, keep one replica, and use an always-on plan. Set `DB_PATH=/data/tomato.sqlite`; provide `JWT_SECRET` (unique random value of at least 32 characters), `WEBHOOK_SECRET`, `ENABLE_EVAL=true`, `ENABLE_DEMO=true` if the public demo is needed, `ENABLE_MOCK_PAYMENTS=true`, and `DISPATCH_RADIUS_KM=8`. Railway supplies `PORT`.
+2. Generate a Railway public HTTPS domain. In the Vercel project, set the Root Directory to the repository root, Framework Preset to Vite, Install Command to `npm ci`, Build Command to `npm run build`, and Output Directory to `frontend/dist`.
+3. Set the Vercel build environment variable `VITE_API_BASE_URL` to the Railway origin only, e.g. `https://your-service.up.railway.app` (no trailing slash and no `/api`). Vite embeds this value at build time; redeploy the frontend after changing it.
+4. On Railway, set `CORS_ORIGINS` to the exact Vercel production origin, e.g. `https://your-project.vercel.app`. Add each preview origin explicitly if previews need API access; do not use `*`. For a custom frontend domain, include its exact HTTPS origin too.
+5. Redeploy the Railway backend after setting variables, then rebuild/redeploy Vercel. Verify `/healthz`, `/docs`, demo/login, and live tracking. Keep the backend at one instance because the database and dispatch worker are single-primary.
+
+For local development, leave `VITE_API_BASE_URL` unset or empty; the Vite dev server proxies `/api`, `/docs`, and `/healthz` to `http://127.0.0.1:3000`. To run Vite against a separately hosted backend, set `VITE_API_BASE_URL` to its origin and configure that backend's `CORS_ORIGINS` with the exact local frontend origin.
+
+1. Push the project to a public GitHub repository (do not commit `.env`). Instructions in START_HERE.md.
+2. In Render, create a Blueprint from that repository and review the plan and disk charges before confirming. Enter a unique admin email and a strong private password when prompted.
+3. Keep the Render service at one instance and retain the persistent disk mounted at `/data`; `DB_PATH=/data/tomato.sqlite` is set in the Blueprint.
+4. For another host, choose a Dockerfile-based service and configure these environment variables:
 
 | Variable | Evaluation deployment |
 |---|---|

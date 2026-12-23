@@ -7,6 +7,7 @@ export function configFromEnv(env = process.env) {
     evalEnabled: env.ENABLE_EVAL === 'true',
     mockPayments: env.ENABLE_MOCK_PAYMENTS === 'true',
     demoEnabled: env.ENABLE_DEMO === 'true',
+    corsOrigins: (env.CORS_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean),
     radiusKm: Number(env.DISPATCH_RADIUS_KM || 8),
     offerMs: 30000,
     offlineMs: 60000,

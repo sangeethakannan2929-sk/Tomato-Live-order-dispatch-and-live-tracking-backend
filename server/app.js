@@ -27,10 +27,34 @@ export function createSystem(config){
   const tracking=createTracking(db,config,orders);
   const support=createSupport(db,config,orders);
   const evaluation=createEval(db,auth,config);
+  const corsOrigins=new Set((config.corsOrigins||[]).map(value=>{
+    let url;
+    try{url=new URL(value);}catch{throw new Error('CORS_ORIGINS must contain valid HTTP(S) origins');}
+    if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.pathname!=='/'||url.search||url.hash)
+      throw new Error('CORS_ORIGINS must contain valid HTTP(S) origins without paths');
+    return url.origin;
+  }));
   const app=express();app.disable('x-powered-by');
   app.use((req,res,next)=>{
     res.set({'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY'});
     if(req.path.startsWith('/api/'))res.set('Cache-Control','no-store');
+    next();
+  });
+  app.use('/api',(req,res,next)=>{
+    const origin=req.get('Origin');
+    if(origin){
+      res.vary('Origin');
+      let requestOrigin;
+      try{requestOrigin=new URL(origin).origin;}catch{}
+      if(!requestOrigin||!corsOrigins.has(requestOrigin))return req.method==='OPTIONS'?res.sendStatus(403):next();
+      res.set({
+        'Access-Control-Allow-Origin':requestOrigin,
+        'Access-Control-Allow-Methods':'GET,POST,OPTIONS',
+        'Access-Control-Allow-Headers':'Authorization,Content-Type,Idempotency-Key,X-Signature',
+        'Access-Control-Max-Age':'600'
+      });
+    }
+    if(req.method==='OPTIONS')return origin?res.sendStatus(204):next();
     next();
   });
   app.get('/healthz',(req,res)=>{db.get('SELECT 1 ok');res.json({ok:true});});

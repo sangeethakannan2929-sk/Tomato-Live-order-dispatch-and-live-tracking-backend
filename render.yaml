@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: tomato-live
+    runtime: docker
+    branch: main
+    plan: 0.5c-512mb
+    numInstances: 1
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    disk:
+      name: tomato-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: DB_PATH
+        value: /data/tomato.sqlite
+      - key: JWT_SECRET
+        generateValue: true
+      - key: WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: ENABLE_EVAL
+        value: "true"
+      - key: ENABLE_DEMO
+        value: "true"
+      - key: ENABLE_MOCK_PAYMENTS
+        value: "true"
+      - key: DISPATCH_RADIUS_KM
+        value: "8"
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
