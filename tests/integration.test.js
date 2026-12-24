@@ -24,7 +24,7 @@ async function mockProvider(t,respond){
       const result=await respond(request,calls.length);
       res.writeHead(result.status||200,{'Content-Type':'application/json'});
       res.end(JSON.stringify(result.status&&result.status!==200
-        ?{error:'mock provider failure'}
+        ?result.errorBody??{error:'mock provider failure'}
         :{choices:[{message:result.message}]}));
     }catch(error){
       failures.push(error);
@@ -450,6 +450,52 @@ test('AI support executes only model-selected tools and identifies unavailable f
   assert.equal(provider.calls.length,2);
   assert.deepEqual(provider.failures,[]);
   assert.equal(provider.calls[1].body.messages.filter(message=>message.role==='tool').length,1);
+  assert.deepEqual(
+    provider.calls[1].body.tools.map(tool=>tool.function.name),
+    ['get_rider_location','classify_delay']
+  );
+});
+test('AI support preserves Groq GPT-OSS reasoning and performs serial tool calls',async t=>{
+  const provider=await mockProvider(t,(request,count)=>{
+    if(count===1)return {message:{...providerToolCallMessage(['get_order_status']),reasoning:'status reasoning'}};
+    const assistantMessages=request.body.messages.filter(message=>message.role==='assistant'&&message.tool_calls?.length);
+    assert.equal(assistantMessages.at(-1).reasoning,count===2?'status reasoning':count===3?'location reasoning':'delay reasoning');
+    assert.equal(Object.hasOwn(assistantMessages.at(-1),'content'),false);
+    if(count===2){
+      assert.deepEqual(request.body.tools.map(tool=>tool.function.name),['get_rider_location','classify_delay']);
+      return {message:{...providerToolCallMessage(['get_rider_location']),reasoning:'location reasoning'}};
+    }
+    if(count===3){
+      assert.deepEqual(request.body.tools.map(tool=>tool.function.name),['classify_delay']);
+      return {message:{...providerToolCallMessage(['classify_delay']),reasoning:'delay reasoning'}};
+    }
+    assert.equal(request.body.parallel_tool_calls,undefined);
+    assert.equal(request.body.tools,undefined);
+    return {message:{role:'assistant',content:JSON.stringify(summaryFromProviderRequest(request))}};
+  });
+  const f=await fixture(t,{
+    aiApiKey:'mock-provider-key',
+    aiBaseUrl:provider.baseUrl,
+    aiModel:'openai/gpt-oss-20b'
+  });
+  const a=await f.actors();const order=await f.create(a);
+  const response=await f.req('/api/support/ask',{
+    method:'POST',token:a.customers[0].token,
+    body:{order_id:order.id,question:'Give me a complete order update.'}
+  });
+  assert.deepEqual(provider.failures,[]);
+  assert.equal(response.status,200);
+  assert.equal(response.data.mode,'llm-tool-router');
+  assert.deepEqual(response.data.tools_used,supportToolNames);
+  assert.equal(response.data.status,'PLACED');
+  assert.equal(response.data.delay_reason,'PAYMENT_PENDING');
+  assert.equal(provider.calls.length,4);
+  assert.deepEqual(provider.failures,[]);
+  assert.equal(provider.calls[0].body.parallel_tool_calls,false);
+  assert.equal(provider.calls[1].body.parallel_tool_calls,false);
+  assert.equal(provider.calls[2].body.parallel_tool_calls,false);
+  assert.equal(provider.calls[1].body.tool_choice,'auto');
+  assert.equal(provider.calls[2].body.tool_choice,'auto');
 });
 test('AI support enforces ownership before provider calls and reports deterministic provider fallback',async t=>{
   const provider=await mockProvider(t,async()=>({status:503}));
@@ -474,6 +520,33 @@ test('AI support enforces ownership before provider calls and reports determinis
   assert.equal(response.data.status,'PLACED');
   assert.equal(response.data.delay_reason,'PAYMENT_PENDING');
   assert.equal(provider.calls.length,1);
+  assert.deepEqual(provider.failures,[]);
+});
+test('AI support logs provider HTTP status and phase without logging response details',async t=>{
+  const privateMarker='provider-response-secret-marker';
+  const provider=await mockProvider(t,(request,count)=>{
+    if(count===1)return {message:providerToolCallMessage(['get_order_status'])};
+    return {status:400,errorBody:{error:{message:privateMarker}}};
+  });
+  const f=await fixture(t,{aiApiKey:'mock-provider-key',aiBaseUrl:provider.baseUrl,aiModel:'mock-support-model'});
+  const a=await f.actors();const order=await f.create(a);
+  const originalError=console.error,logs=[];
+  let response;
+  console.error=(...args)=>logs.push(args);
+  try{
+    response=await f.req('/api/support/ask',{
+      method:'POST',token:a.customers[0].token,
+      body:{order_id:order.id,question:'Where is my order?'}
+    });
+  }finally{
+    console.error=originalError;
+  }
+  assert.equal(response.status,200);
+  assert.equal(response.data.mode,'local-tool-router');
+  assert.equal(response.data.fallback_reason,'provider_http_error');
+  assert.deepEqual(response.data.tools_used,['get_order_status']);
+  assert.deepEqual(logs,[['AI provider request failed',{phase:'tool_result_followup',status:400}]]);
+  assert.doesNotMatch(JSON.stringify(logs),/mock-provider-key|provider-response-secret-marker/);
   assert.deepEqual(provider.failures,[]);
 });
 test('AI-compatible provider configuration supports generic and legacy environment names',()=>{

@@ -55,7 +55,7 @@ function completionsUrl(baseUrl){
   return url.toString();
 }
 
-async function requestCompletion(config,messages,options={}){
+async function requestCompletion(config,messages,options={},phase='initial'){
   if(!config.aiApiKey)throw new ProviderError('provider_not_configured');
   const url=completionsUrl(config.aiBaseUrl);
   let response;
@@ -69,7 +69,10 @@ async function requestCompletion(config,messages,options={}){
   }catch{
     throw new ProviderError('provider_unavailable');
   }
-  if(!response.ok)throw new ProviderError('provider_http_error');
+  if(!response.ok){
+    console.error('AI provider request failed',{phase,status:response.status});
+    throw new ProviderError('provider_http_error');
+  }
   let payload;
   try{payload=await response.json();}
   catch{throw new ProviderError('provider_response_invalid');}
@@ -98,6 +101,14 @@ function parseToolCalls(message){
     ids.add(id);names.add(name);
     return {id,type:'function',function:{name,arguments:'{}'}};
   });
+}
+
+function assistantToolMessage(message,calls){
+  const continuation={role:'assistant',tool_calls:calls};
+  if(typeof message.content==='string')continuation.content=message.content;
+  if(typeof message.reasoning==='string')continuation.reasoning=message.reasoning;
+  if(typeof message.reasoning_content==='string')continuation.reasoning_content=message.reasoning_content;
+  return continuation;
 }
 
 function canonicalJson(value){
@@ -198,29 +209,51 @@ function supportResponse({orderId,question,results,toolsUsed,mode,fallbackReason
 }
 
 async function modelToolCycle(question,config,getImplementations,state){
-  const system='You are a food-delivery support tool router. Select only the provided tools needed to answer the customer. For a complete order update, call get_order_status, get_rider_location and classify_delay. Tool arguments must be empty. Do not answer from memory. After tool results arrive, return only a JSON object with exactly the fields tools_used, status, payment_status, rider_location, eta_minutes, delay_reason, and delay_explanation. Copy only facts from the tool results. Use null for facts whose tool was not called or returned no value. Do not infer or add facts.';
+  const system='You are a food-delivery support tool router. Select only the provided tools needed to answer the customer. For a complete order update, call get_order_status, get_rider_location and classify_delay, using additional turns if needed. For delivery location or arrival-time questions, call get_rider_location; for delay questions, call classify_delay. Tool arguments must be empty. Do not answer from memory. After all relevant tool results arrive, return only a JSON object with exactly the fields tools_used, status, payment_status, rider_location, eta_minutes, delay_reason, and delay_explanation. Copy only facts from the tool results. Use null for facts whose tool was not called or returned no value. Do not infer or add facts.';
   const messages=[{role:'system',content:system},{role:'user',content:question}];
-  const first=await requestCompletion(config,messages,{tools,tool_choice:'required',parallel_tool_calls:true});
-  const calls=parseToolCalls(first);
-  const names=calls.map(call=>call.function.name);
-  const implementations=await getImplementations();
-  const results=await executeTools(names,implementations);
-  state.names=names;
-  state.results=results;
-  const toolMessages=calls.map(call=>({
-    role:'tool',
-    tool_call_id:call.id,
-    name:call.function.name,
-    content:JSON.stringify(results[call.function.name])
-  }));
-  const followupMessages=[
-    ...messages,
-    {role:'assistant',content:null,tool_calls:calls},
-    ...toolMessages
-  ];
-  const final=await requestCompletion(config,followupMessages);
-  validateProviderSummary(final,expectedSummary(results,names));
-  return {results,names};
+  const parallelToolCalls=!/^openai\/gpt-oss(?:-|$)/i.test(config.aiModel||'');
+  let message=await requestCompletion(
+    config,messages,
+    {tools,tool_choice:'required',parallel_tool_calls:parallelToolCalls},
+    'tool_selection'
+  );
+  const names=[];
+  const results={};
+  while(true){
+    const calls=Array.isArray(message.tool_calls)&&message.tool_calls.length
+      ?parseToolCalls(message)
+      :null;
+    if(!calls){
+      if(!names.length)throw new ProviderError('provider_tool_calls_invalid');
+      validateProviderSummary(message,expectedSummary(results,names));
+      return {results,names};
+    }
+    if(calls.some(call=>names.includes(call.function.name)))
+      throw new ProviderError('provider_tool_calls_invalid');
+    const implementations=await getImplementations();
+    const batch=await executeTools(calls.map(call=>call.function.name),implementations);
+    Object.assign(results,batch);
+    names.push(...calls.map(call=>call.function.name));
+    state.names=[...names];
+    state.results={...results};
+    messages.push(assistantToolMessage(message,calls));
+    for(const call of calls){
+      messages.push({
+        role:'tool',
+        tool_call_id:call.id,
+        name:call.function.name,
+        content:JSON.stringify(results[call.function.name])
+      });
+    }
+    const remainingTools=tools.filter(tool=>!names.includes(tool.function.name));
+    const options=remainingTools.length
+      ?{tools:remainingTools,tool_choice:'auto',parallel_tool_calls:parallelToolCalls}
+      :{};
+    message=await requestCompletion(
+      config,messages,options,
+      remainingTools.length?'tool_result_followup':'final_summary'
+    );
+  }
 }
 
 export function createSupport(db,config,orders){
