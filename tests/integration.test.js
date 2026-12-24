@@ -375,8 +375,8 @@ test('AI support completes a provider-mocked tool-call cycle and validates groun
   assert.equal(response.data.rider_location.lng,point.lng);
   assert.ok(response.data.eta_minutes>0);
   assert.equal(response.data.delay_reason,'IN_TRANSIT');
-  assert.match(response.data.answer,/Order status: PICKED_UP; payment status: PAID/);
-  assert.match(response.data.answer,/Rider location: 13\.025, 80\.235 \(online\)/);
+  assert.match(response.data.answer,/Your order is picked up; payment is confirmed/);
+  assert.match(response.data.answer,/Rider is online at 13\.025, 80\.235/);
   assert.match(response.data.answer,/Estimated arrival: about \d+ minutes/);
   assert.equal(provider.calls.length,2);
   assert.deepEqual(provider.failures,[]);
@@ -396,7 +396,7 @@ test('AI support completes a provider-mocked tool-call cycle and validates groun
 });
 test('AI support rejects model summaries that contradict tool results',async t=>{
   const provider=await mockProvider(t,(request,count)=>{
-    if(count===1)return {message:providerToolCallMessage(supportToolNames)};
+    if(count===1)return {message:providerToolCallMessage(['get_order_status'])};
     const summary=summaryFromProviderRequest(request);
     summary.status='DELIVERED';
     summary.eta_minutes=0;
@@ -445,15 +445,98 @@ test('AI support executes only model-selected tools and identifies unavailable f
   assert.equal(response.data.status,'PLACED');
   assert.equal(response.data.rider_location,null);
   assert.equal(response.data.delay_reason,null);
-  assert.match(response.data.answer,/Rider location and ETA were not retrieved/);
+  assert.match(response.data.answer,/Your order is placed; payment is still pending/);
   assert.equal(delayToolQueries,0);
   assert.equal(provider.calls.length,2);
   assert.deepEqual(provider.failures,[]);
   assert.equal(provider.calls[1].body.messages.filter(message=>message.role==='tool').length,1);
-  assert.deepEqual(
-    provider.calls[1].body.tools.map(tool=>tool.function.name),
-    ['get_rider_location','classify_delay']
-  );
+  assert.equal(provider.calls[1].body.tools,undefined);
+});
+test('AI support requires order status and rider tracking for where questions',async t=>{
+  const provider=await mockProvider(t,(request,count)=>{
+    if(count===1){
+      assert.deepEqual(request.body.tools.map(tool=>tool.function.name),['get_order_status','get_rider_location']);
+      return {message:providerToolCallMessage(['get_rider_location'])};
+    }
+    if(count===2){
+      assert.deepEqual(request.body.tools.map(tool=>tool.function.name),['get_order_status']);
+      assert.equal(request.body.tool_choice,'required');
+      return {message:providerToolCallMessage(['get_order_status'])};
+    }
+    return {message:{role:'assistant',content:JSON.stringify(summaryFromProviderRequest(request))}};
+  });
+  const f=await fixture(t,{aiApiKey:'mock-provider-key',aiBaseUrl:provider.baseUrl,aiModel:'openai/gpt-oss-20b'});
+  const a=await f.actors();const order=await f.create(a);
+  await f.ready(a,order);
+  const offer=await f.until(async()=> (await f.offers(a.riders[0])).data.offers[0]);
+  assert.equal((await f.accept(a.riders[0],offer)).status,200);
+  assert.equal((await f.status(order,a.riders[0],'PICKED_UP')).status,200);
+  const point={lat:13.025,lng:80.235};
+  assert.equal((await f.loc(a.riders[0],point)).status,200);
+  const response=await f.req('/api/support/ask',{
+    method:'POST',token:a.customers[0].token,
+    body:{order_id:order.id,question:'Where is my order?'}
+  });
+  assert.equal(response.status,200);
+  assert.equal(response.data.mode,'llm-tool-router');
+  assert.deepEqual(response.data.tools_used,['get_rider_location','get_order_status']);
+  assert.equal(response.data.status,'PICKED_UP');
+  assert.equal(response.data.payment_status,'PAID');
+  assert.equal(response.data.rider_location.lat,point.lat);
+  assert.ok(response.data.eta_minutes>0);
+  assert.match(response.data.answer,/Your order is picked up; payment is confirmed/);
+  assert.match(response.data.answer,/Rider is online at 13\.025, 80\.235/);
+  assert.match(response.data.answer,/Estimated arrival: about \d+ minutes/);
+  assert.equal(provider.calls.length,3);
+  assert.deepEqual(provider.failures,[]);
+});
+test('AI support requires status and delay tools for late questions and explains pending payment',async t=>{
+  const provider=await mockProvider(t,(request,count)=>{
+    if(count===1){
+      assert.deepEqual(request.body.tools.map(tool=>tool.function.name),['get_order_status','classify_delay']);
+      return {message:providerToolCallMessage(['classify_delay'])};
+    }
+    if(count===2){
+      assert.deepEqual(request.body.tools.map(tool=>tool.function.name),['get_order_status']);
+      assert.equal(request.body.tool_choice,'required');
+      return {message:providerToolCallMessage(['get_order_status'])};
+    }
+    return {message:{role:'assistant',content:JSON.stringify(summaryFromProviderRequest(request))}};
+  });
+  const f=await fixture(t,{aiApiKey:'mock-provider-key',aiBaseUrl:provider.baseUrl,aiModel:'openai/gpt-oss-20b'});
+  const a=await f.actors();const order=await f.create(a);
+  const response=await f.req('/api/support/ask',{
+    method:'POST',token:a.customers[0].token,
+    body:{order_id:order.id,question:'Why is it late?'}
+  });
+  assert.equal(response.status,200);
+  assert.equal(response.data.mode,'llm-tool-router');
+  assert.deepEqual(response.data.tools_used,['classify_delay','get_order_status']);
+  assert.equal(response.data.status,'PLACED');
+  assert.equal(response.data.payment_status,'PENDING');
+  assert.equal(response.data.delay_reason,'PAYMENT_PENDING');
+  assert.match(response.data.answer,/Your order is placed; payment is still pending/);
+  assert.equal(provider.calls.length,3);
+  assert.deepEqual(provider.failures,[]);
+});
+test('delivered orders are reported complete without an ETA',async t=>{
+  const f=await fixture(t);const a=await f.actors();const order=await f.create(a);
+  await f.ready(a,order);
+  const offer=await f.until(async()=> (await f.offers(a.riders[0])).data.offers[0]);
+  assert.equal((await f.accept(a.riders[0],offer)).status,200);
+  assert.equal((await f.status(order,a.riders[0],'PICKED_UP')).status,200);
+  assert.equal((await f.loc(a.riders[0],center)).status,200);
+  assert.equal((await f.status(order,a.riders[0],'DELIVERED')).status,200);
+  const response=await f.req('/api/support/ask',{
+    method:'POST',token:a.customers[0].token,
+    body:{order_id:order.id,question:'Where is my order?'}
+  });
+  assert.equal(response.status,200);
+  assert.equal(response.data.status,'DELIVERED');
+  assert.equal(response.data.payment_status,'PAID');
+  assert.equal(response.data.eta_minutes,0);
+  assert.equal(response.data.answer,'Your order has been delivered; payment is confirmed.');
+  assert.doesNotMatch(response.data.answer,/ETA|arrival/i);
 });
 test('AI support preserves Groq GPT-OSS reasoning and performs serial tool calls',async t=>{
   const provider=await mockProvider(t,(request,count)=>{
@@ -494,8 +577,8 @@ test('AI support preserves Groq GPT-OSS reasoning and performs serial tool calls
   assert.equal(provider.calls[0].body.parallel_tool_calls,false);
   assert.equal(provider.calls[1].body.parallel_tool_calls,false);
   assert.equal(provider.calls[2].body.parallel_tool_calls,false);
-  assert.equal(provider.calls[1].body.tool_choice,'auto');
-  assert.equal(provider.calls[2].body.tool_choice,'auto');
+  assert.equal(provider.calls[1].body.tool_choice,'required');
+  assert.equal(provider.calls[2].body.tool_choice,'required');
 });
 test('AI support enforces ownership before provider calls and reports deterministic provider fallback',async t=>{
   const provider=await mockProvider(t,async()=>({status:503}));
@@ -525,7 +608,7 @@ test('AI support enforces ownership before provider calls and reports determinis
 test('AI support logs provider HTTP status and phase without logging response details',async t=>{
   const privateMarker='provider-response-secret-marker';
   const provider=await mockProvider(t,(request,count)=>{
-    if(count===1)return {message:providerToolCallMessage(['get_order_status'])};
+    if(count===1)return {message:providerToolCallMessage(['get_rider_location'])};
     return {status:400,errorBody:{error:{message:privateMarker}}};
   });
   const f=await fixture(t,{aiApiKey:'mock-provider-key',aiBaseUrl:provider.baseUrl,aiModel:'mock-support-model'});
@@ -544,7 +627,9 @@ test('AI support logs provider HTTP status and phase without logging response de
   assert.equal(response.status,200);
   assert.equal(response.data.mode,'local-tool-router');
   assert.equal(response.data.fallback_reason,'provider_http_error');
-  assert.deepEqual(response.data.tools_used,['get_order_status']);
+  assert.deepEqual(response.data.tools_used,['get_rider_location','get_order_status']);
+  assert.equal(response.data.status,'PLACED');
+  assert.equal(response.data.payment_status,'PENDING');
   assert.deepEqual(logs,[['AI provider request failed',{phase:'tool_result_followup',status:400}]]);
   assert.doesNotMatch(JSON.stringify(logs),/mock-provider-key|provider-response-secret-marker/);
   assert.deepEqual(provider.failures,[]);

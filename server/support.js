@@ -81,14 +81,14 @@ async function requestCompletion(config,messages,options={},phase='initial'){
   return message;
 }
 
-function parseToolCalls(message){
+function parseToolCalls(message,allowedNames=toolNames){
   const calls=message.tool_calls;
   if(!Array.isArray(calls)||!calls.length||calls.length>toolNames.length)
     throw new ProviderError('provider_tool_calls_invalid');
   const ids=new Set(),names=new Set();
   return calls.map(call=>{
     const id=call?.id,name=call?.function?.name;
-    if(typeof id!=='string'||!id||ids.has(id)||!toolNames.includes(name)||names.has(name)||call.type!=='function')
+    if(typeof id!=='string'||!id||ids.has(id)||!allowedNames.includes(name)||names.has(name)||call.type!=='function')
       throw new ProviderError('provider_tool_calls_invalid');
     let args;
     try{
@@ -109,6 +109,19 @@ function assistantToolMessage(message,calls){
   if(typeof message.reasoning==='string')continuation.reasoning=message.reasoning;
   if(typeof message.reasoning_content==='string')continuation.reasoning_content=message.reasoning_content;
   return continuation;
+}
+
+function requiredToolsForQuestion(question){
+  const asksForLocation=/\b(?:where|track(?:ing)?|location|rider|eta|arrival|arrive)\b/i.test(question);
+  const asksForDelay=/\b(?:late|delay(?:ed)?|stuck|overdue|taking\s+(?:so\s+)?long)\b/i.test(question);
+  const asksForStatus=/\b(?:status|payment|paid|delivered|placed|accepted|ready|progress)\b/i.test(question);
+  const asksForCompleteUpdate=/\b(?:complete|full|overall)\b.*\b(?:order|delivery|update|details)\b/i.test(question);
+  if(asksForCompleteUpdate)return [...toolNames];
+  const required=[];
+  if(asksForLocation||asksForDelay||asksForStatus)required.push('get_order_status');
+  if(asksForLocation)required.push('get_rider_location');
+  if(asksForDelay)required.push('classify_delay');
+  return required;
 }
 
 function canonicalJson(value){
@@ -163,25 +176,49 @@ function groundedAnswer(question,results){
   const status=results.get_order_status;
   const location=results.get_rider_location;
   const delay=results.classify_delay;
-  const parts=[];
-  if(status)parts.push(`Order status: ${status.status}; payment status: ${status.payment_status}.`);
-  else parts.push('Order status and payment status were not retrieved.');
-  if(delay)parts.push(`${delay.explanation} (Delay reason: ${delay.code}.)`);
-  else parts.push('The delay reason was not retrieved.');
-  if(location){
-    if(location.rider_location){
+  const state=value=>String(value||'').toLowerCase().replaceAll('_',' ');
+  const payment=status?.payment_status==='PAID'?'confirmed':'still pending';
+  const statusText=status
+    ?`Your order is ${state(status.status)}; payment is ${payment}.`
+    :'I could not retrieve the order status.';
+  const delayQuestion=/\b(?:late|delay(?:ed)?|stuck|overdue|taking\s+(?:so\s+)?long)\b/i.test(question);
+  const locationQuestion=/\b(?:where|track(?:ing)?|location|rider|eta|arrival|arrive)\b/i.test(question);
+  const completeQuestion=/\b(?:complete|full|overall)\b.*\b(?:order|delivery|update|details)\b/i.test(question);
+
+  if(delayQuestion){
+    if(status?.status==='DELIVERED')return `Your order has been delivered; payment is ${payment}.`;
+  }
+
+  if((locationQuestion||completeQuestion)&&status?.status==='DELIVERED')
+    return `Your order has been delivered; payment is ${payment}.`;
+
+  const parts=[statusText];
+  if(delayQuestion||completeQuestion){
+    if(delay?.code==='PAYMENT_PENDING'){
+      if(!status||status.payment_status==='PAID')parts.push('Payment has not been confirmed.');
+    }else if(delay){
+      parts.push(delay.is_late?`It is delayed: ${delay.explanation}`:`No delay threshold has been crossed. ${delay.explanation}`);
+    }else{
+      parts.push('I could not retrieve a delay reason.');
+    }
+  }
+  if(locationQuestion||completeQuestion){
+    if(location?.rider_location){
       const point=location.rider_location;
-      parts.push(`Rider location: ${point.lat}, ${point.lng} (${point.online?'online':'offline'}).`);
-    }else parts.push('Rider location is not available yet.');
-    if(status?.status==='DELIVERED')parts.push('Delivery is complete.');
-    else if(location.eta_minutes===null)parts.push('A reliable rider ETA is not available yet.');
-    else parts.push(`Estimated arrival: about ${location.eta_minutes} minute${location.eta_minutes===1?'':'s'} (distance-based estimate).`);
-  }else parts.push('Rider location and ETA were not retrieved.');
-  const lateQuestion=/late|delay|taking|long|why/i.test(question);
-  const prefix=lateQuestion&&delay
-    ?(delay.is_late?'The order has passed a configured delay threshold. ':'There is no confirmed overdue threshold for this order yet. ')
-    :'';
-  return (prefix+parts.join(' ')).trim();
+      parts.push(`Rider is ${point.online?'online':'offline'} at ${point.lat}, ${point.lng}.`);
+    }else if(location){
+      parts.push('Rider location is not available yet.');
+    }else{
+      parts.push('Tracking details are not available yet.');
+    }
+    if(location?.eta_minutes==null)parts.push('No ETA is available yet.');
+    else parts.push(`Estimated arrival: about ${location.eta_minutes} minute${location.eta_minutes===1?'':'s'}.`);
+  }
+  if(delayQuestion||locationQuestion||completeQuestion)return parts.join(' ');
+  if(status)return statusText;
+  if(delay)return delay.explanation;
+  if(location?.eta_minutes!=null)return `Estimated arrival: about ${location.eta_minutes} minutes.`;
+  return 'I could not retrieve current order details.';
 }
 
 function supportResponse({orderId,question,results,toolsUsed,mode,fallbackReason}){
@@ -209,19 +246,25 @@ function supportResponse({orderId,question,results,toolsUsed,mode,fallbackReason
 }
 
 async function modelToolCycle(question,config,getImplementations,state){
-  const system='You are a food-delivery support tool router. Select only the provided tools needed to answer the customer. For a complete order update, call get_order_status, get_rider_location and classify_delay, using additional turns if needed. For delivery location or arrival-time questions, call get_rider_location; for delay questions, call classify_delay. Tool arguments must be empty. Do not answer from memory. After all relevant tool results arrive, return only a JSON object with exactly the fields tools_used, status, payment_status, rider_location, eta_minutes, delay_reason, and delay_explanation. Copy only facts from the tool results. Use null for facts whose tool was not called or returned no value. Do not infer or add facts.';
+  const system='You are a food-delivery support tool router. Select only the provided tools needed to answer the customer. For delivery location or arrival-time questions, call get_order_status and get_rider_location. For delay questions, call get_order_status and classify_delay. For a complete order update, call all three, using additional turns if needed. Tool arguments must be empty. Do not answer from memory. After all relevant tool results arrive, return only a JSON object with exactly the fields tools_used, status, payment_status, rider_location, eta_minutes, delay_reason, and delay_explanation. Copy only facts from the tool results. Use null for facts whose tool was not called or returned no value. Do not infer or add facts.';
   const messages=[{role:'system',content:system},{role:'user',content:question}];
+  const requiredNames=requiredToolsForQuestion(question);
+  state.requiredNames=requiredNames;
+  const initialTools=requiredNames.length
+    ?tools.filter(tool=>requiredNames.includes(tool.function.name))
+    :tools;
   const parallelToolCalls=!/^openai\/gpt-oss(?:-|$)/i.test(config.aiModel||'');
+  let offeredTools=initialTools;
   let message=await requestCompletion(
     config,messages,
-    {tools,tool_choice:'required',parallel_tool_calls:parallelToolCalls},
+    {tools:offeredTools,tool_choice:'required',parallel_tool_calls:parallelToolCalls},
     'tool_selection'
   );
   const names=[];
   const results={};
   while(true){
     const calls=Array.isArray(message.tool_calls)&&message.tool_calls.length
-      ?parseToolCalls(message)
+      ?parseToolCalls(message,offeredTools.map(tool=>tool.function.name))
       :null;
     if(!calls){
       if(!names.length)throw new ProviderError('provider_tool_calls_invalid');
@@ -245,10 +288,18 @@ async function modelToolCycle(question,config,getImplementations,state){
         content:JSON.stringify(results[call.function.name])
       });
     }
-    const remainingTools=tools.filter(tool=>!names.includes(tool.function.name));
+    const requiredRemaining=requiredNames.filter(name=>!names.includes(name));
+    const remainingTools=requiredNames.length
+      ?tools.filter(tool=>requiredRemaining.includes(tool.function.name))
+      :tools.filter(tool=>!names.includes(tool.function.name));
     const options=remainingTools.length
-      ?{tools:remainingTools,tool_choice:'auto',parallel_tool_calls:parallelToolCalls}
+      ?{
+        tools:remainingTools,
+        tool_choice:requiredRemaining.length?'required':'auto',
+        parallel_tool_calls:parallelToolCalls
+      }
       :{};
+    offeredTools=remainingTools;
     message=await requestCompletion(
       config,messages,options,
       remainingTools.length?'tool_result_followup':'final_summary'
@@ -269,7 +320,7 @@ export function createSupport(db,config,orders){
       const names=toolNames.slice(),results=await executeTools(names,toolImplementations(db,row,config));
       return supportResponse({orderId,question:input.question,results,toolsUsed:names,mode:'local-tool-router',fallbackReason:'provider_not_configured'});
     }
-    const state={names:[],results:null};
+    const state={names:[],results:null,requiredNames:[]};
     try{
       const cycle=await modelToolCycle(input.question,config,async()=>{
         // Recheck ownership after the provider request; the model cannot choose another order.
@@ -284,6 +335,14 @@ export function createSupport(db,config,orders){
         const row=await orders.get(orderId);await orders.visible(actor,row);
         names=toolNames.slice();
         results=await executeTools(names,toolImplementations(db,row,config));
+      }else{
+        const missing=(state.requiredNames||[]).filter(name=>!names.includes(name));
+        if(missing.length){
+          const row=await orders.get(orderId);await orders.visible(actor,row);
+          const additional=await executeTools(missing,toolImplementations(db,row,config));
+          results={...results,...additional};
+          names=[...names,...missing];
+        }
       }
       return supportResponse({
         orderId,question:input.question,results,toolsUsed:names,
