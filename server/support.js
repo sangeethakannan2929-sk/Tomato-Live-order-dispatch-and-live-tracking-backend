@@ -146,13 +146,77 @@ function expectedSummary(results,toolsUsed){
   };
 }
 
-function validateProviderSummary(message,expected){
+function validateProviderSummary(message,expected,results){
   if(typeof message.content!=='string')throw new ProviderError('provider_summary_invalid');
   let actual;
   try{actual=JSON.parse(message.content);}
   catch{throw new ProviderError('provider_summary_invalid');}
-  if(!isRecord(actual)||canonicalJson(actual)!==canonicalJson(expected))
+  if(!isRecord(actual))throw new ProviderError('provider_summary_mismatch');
+
+  const has=(value,key)=>Object.prototype.hasOwnProperty.call(value,key);
+  const allowedFields=new Set(Object.keys(expected));
+  const mismatches=[];
+  if(Object.keys(actual).some(key=>!allowedFields.has(key)))mismatches.push('unexpected_fields');
+
+  for(const [key,value] of Object.entries(expected)){
+    if(key==='tools_used'){
+      const tools=actual.tools_used;
+      if(!Array.isArray(tools)||tools.length!==value.length||
+          new Set(tools).size!==tools.length||tools.some(name=>!value.includes(name)))
+        mismatches.push('tools_used');
+      continue;
+    }
+
+    if(key==='rider_location'){
+      if(!has(actual,key)){
+        if(value!==null)mismatches.push(key);
+        continue;
+      }
+      const supplied=actual[key];
+      if(value===null){
+        if(supplied!==null)mismatches.push(key);
+        continue;
+      }
+      if(!isRecord(supplied)){
+        mismatches.push(key);
+        continue;
+      }
+      const locationResult=results.get_rider_location;
+      const sourcePoint=locationResult?.rider_location;
+      const allowedLocation={
+        lat:value.lat,
+        lng:value.lng,
+        online:value.online,
+        last_seen:sourcePoint?.last_seen,
+        rider_id:locationResult?.rider_id
+      };
+      for(const field of ['lat','lng','online']){
+        if(!has(supplied,field)||canonicalJson(supplied[field])!==canonicalJson(value[field]))
+          mismatches.push(`${key}.${field}`);
+      }
+      for(const field of Object.keys(supplied)){
+        if(!has(allowedLocation,field)){
+          mismatches.push(`${key}.unexpected_fields`);
+        }else if(canonicalJson(supplied[field])!==canonicalJson(allowedLocation[field])){
+          mismatches.push(`${key}.${field}`);
+        }
+      }
+      continue;
+    }
+
+    if(!has(actual,key)){
+      if(value!==null)mismatches.push(key);
+    }else if(canonicalJson(actual[key])!==canonicalJson(value)){
+      mismatches.push(key);
+    }
+  }
+
+  if(mismatches.length){
+    console.error('AI provider summary did not match tool results',{
+      fields:[...new Set(mismatches)].sort()
+    });
     throw new ProviderError('provider_summary_mismatch');
+  }
 }
 
 function toolImplementations(db,row,config){
@@ -246,7 +310,7 @@ function supportResponse({orderId,question,results,toolsUsed,mode,fallbackReason
 }
 
 async function modelToolCycle(question,config,getImplementations,state){
-  const system='You are a food-delivery support tool router. Select only the provided tools needed to answer the customer. For delivery location or arrival-time questions, call get_order_status and get_rider_location. For delay questions, call get_order_status and classify_delay. For a complete order update, call all three, using additional turns if needed. Tool arguments must be empty. Do not answer from memory. After all relevant tool results arrive, return only a JSON object with exactly the fields tools_used, status, payment_status, rider_location, eta_minutes, delay_reason, and delay_explanation. Copy only facts from the tool results. Use null for facts whose tool was not called or returned no value. Do not infer or add facts.';
+  const system='You are a food-delivery support tool router. Select only the provided tools needed to answer the customer. For delivery location or arrival-time questions, call get_order_status and get_rider_location. For delay questions, call get_order_status and classify_delay. For a complete order update, call all three, using additional turns if needed. Tool arguments must be empty. Do not answer from memory. After all relevant tool results arrive, return only a JSON object with exactly the fields tools_used, status, payment_status, rider_location, eta_minutes, delay_reason, and delay_explanation. Include every field and use null when unavailable. tools_used must contain each tool that returned results exactly once; its order does not matter. rider_location must be null or an object containing exactly lat, lng, and online. Copy only facts from the tool results. Do not infer or add facts.';
   const messages=[{role:'system',content:system},{role:'user',content:question}];
   const requiredNames=requiredToolsForQuestion(question);
   state.requiredNames=requiredNames;
@@ -268,7 +332,7 @@ async function modelToolCycle(question,config,getImplementations,state){
       :null;
     if(!calls){
       if(!names.length)throw new ProviderError('provider_tool_calls_invalid');
-      validateProviderSummary(message,expectedSummary(results,names));
+      validateProviderSummary(message,expectedSummary(results,names),results);
       return {results,names};
     }
     if(calls.some(call=>names.includes(call.function.name)))

@@ -394,6 +394,44 @@ test('AI support completes a provider-mocked tool-call cycle and validates groun
   );
   assert.ok(followup.messages.some(message=>message.role==='assistant'&&message.tool_calls?.length===3));
 });
+test('AI support accepts equivalent provider summaries without trusting extra tool metadata',async t=>{
+  const provider=await mockProvider(t,(request,count)=>{
+    if(count===1)return {message:providerToolCallMessage(['get_rider_location','get_order_status'])};
+    const summary=summaryFromProviderRequest(request);
+    summary.tools_used.reverse();
+    delete summary.delay_reason;
+    delete summary.delay_explanation;
+    const locationResult=JSON.parse(
+      request.body.messages.find(message=>message.role==='tool'&&message.name==='get_rider_location').content
+    );
+    summary.rider_location.last_seen=locationResult.rider_location.last_seen;
+    summary.rider_location.rider_id=locationResult.rider_id;
+    return {message:{role:'assistant',content:JSON.stringify(summary)}};
+  });
+  const f=await fixture(t,{aiApiKey:'mock-provider-key',aiBaseUrl:provider.baseUrl,aiModel:'mock-support-model'});
+  const a=await f.actors(1);const order=await f.create(a);
+  await f.ready(a,order);
+  const rider=a.riders[0],offer=await f.until(async()=> (await f.offers(rider)).data.offers[0]);
+  assert.equal((await f.accept(rider,offer)).status,200);
+  assert.equal((await f.status(order,rider,'PICKED_UP')).status,200);
+  const point={lat:13.025,lng:80.235};
+  assert.equal((await f.loc(rider,point)).status,200);
+  const response=await f.req('/api/support/ask',{
+    method:'POST',token:a.customers[0].token,
+    body:{order_id:order.id,question:'Where is my order?'}
+  });
+  assert.equal(response.status,200);
+  assert.equal(response.data.mode,'llm-tool-router');
+  assert.equal(response.data.fallback_reason,undefined);
+  assert.deepEqual(response.data.tools_used,['get_rider_location','get_order_status']);
+  assert.equal(response.data.status,'PICKED_UP');
+  assert.equal(response.data.payment_status,'PAID');
+  assert.equal(response.data.rider_location.lat,point.lat);
+  assert.equal(response.data.rider_location.lng,point.lng);
+  assert.ok(response.data.eta_minutes>0);
+  assert.equal(provider.calls.length,2);
+  assert.deepEqual(provider.failures,[]);
+});
 test('AI support rejects model summaries that contradict tool results',async t=>{
   const provider=await mockProvider(t,(request,count)=>{
     if(count===1)return {message:providerToolCallMessage(['get_order_status'])};
