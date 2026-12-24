@@ -1,13 +1,19 @@
-import {useEffect,useRef} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 
 const marker=(label,color)=>L.divIcon({className:'custom-map-marker',html:'<div style="background:'+color+'">'+label+'</div>',iconSize:[36,36],iconAnchor:[18,18]});
 export default function MapView({pickup,dropoff,rider,orderId}){
-  const element=useRef(null),map=useRef(null),layer=useRef(null),lastId=useRef(null);
+  const element=useRef(null),map=useRef(null),layer=useRef(null),lastId=useRef(null),[tilesUnavailable,setTilesUnavailable]=useState(false);
   useEffect(()=>{
     map.current=L.map(element.current,{scrollWheelZoom:false,zoomControl:true,zoomAnimation:false,fadeAnimation:false,markerZoomAnimation:false}).setView([13.0067,80.2206],13);
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap contributors',maxZoom:19}).addTo(map.current);
+    const tiles=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
+      attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>',
+      maxZoom:19,referrerPolicy:'strict-origin-when-cross-origin'
+    });
+    tiles.on('tileerror',()=>setTilesUnavailable(true));
+    tiles.on('tileload',()=>setTilesUnavailable(false));
+    tiles.addTo(map.current);
     layer.current=L.layerGroup().addTo(map.current);
     return()=>{if(map.current){map.current.stop();map.current.remove();}map.current=null;layer.current=null;};
   },[]);
@@ -21,5 +27,5 @@ export default function MapView({pickup,dropoff,rider,orderId}){
     if(points.length>1)L.polyline(rider&&dropoff?[[rider.lat,rider.lng],[dropoff.lat,dropoff.lng]]:points.slice(0,2),{color:'#e45044',weight:3,dashArray:'7 7',opacity:.8}).addTo(layer.current);
     if(orderId!==lastId.current&&points.length){map.current.fitBounds(points,{padding:[42,42],maxZoom:15,animate:false});lastId.current=orderId;}
   },[pickup,dropoff,rider,orderId]);
-  return <div className="map-wrap"><div ref={element} className="map"/><div className="map-legend"><span><b className="dot coral"/> Pickup</span><span><b className="dot blue"/> Rider</span><span><b className="dot green"/> Drop-off</span><small>Dashed line is an estimate, not a road route.</small></div></div>;
+  return <div className="map-wrap"><div ref={element} className="map"/>{tilesUnavailable&&<div className="map-tile-warning" role="status">Map tiles are unavailable. Location markers are still shown; try again later.</div>}<div className="map-legend"><span><b className="dot coral"/> Pickup</span><span><b className="dot blue"/> Rider</span><span><b className="dot green"/> Drop-off</span><small>Dashed line is an estimate, not a road route.</small></div></div>;
 }

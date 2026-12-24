@@ -15,10 +15,24 @@ import { updateLocation,riderLoad } from './geo.js';
 import { openapi } from './openapi.js';
 import { coords,errorHandler,fail,parse,rateLimit } from './http.js';
 
+function databaseIdentity(connectionString){
+  const url=new URL(connectionString);
+  return url.hostname.toLowerCase().replace(/-pooler(?=\.|$)/,'')+url.pathname;
+}
+
 export async function createSystem(config){
   if(typeof config.jwtSecret!=='string'||config.jwtSecret.length<32)throw new Error('Set JWT_SECRET (32+ chars) in .env');
   if(!config.webhookSecret)throw new Error('Set WEBHOOK_SECRET in .env');
   if(!Number.isFinite(config.radiusKm)||config.radiusKm<=0||config.radiusKm>100)throw new Error('DISPATCH_RADIUS_KM must be 0–100');
+  if(config.demoSandboxEnabled){
+    if(!config.demoDatabaseUrl)throw new Error('Set DEMO_DATABASE_URL to an isolated PostgreSQL database');
+    if(typeof config.demoJwtSecret!=='string'||config.demoJwtSecret.length<32)throw new Error('Set DEMO_JWT_SECRET (32+ chars)');
+    if(typeof config.demoWebhookSecret!=='string'||config.demoWebhookSecret.length<32)throw new Error('Set DEMO_WEBHOOK_SECRET (32+ chars)');
+    if(config.databaseUrl){
+      if(databaseIdentity(config.databaseUrl)===databaseIdentity(config.demoDatabaseUrl))
+        throw new Error('DEMO_DATABASE_URL must identify a database separate from DATABASE_URL');
+    }
+  }
   const db=await openDb(config.databaseUrl,config.dbOptions);
   let auth;
   try{
@@ -29,7 +43,8 @@ export async function createSystem(config){
   }
   const orders=createOrders(db,auth);
   const dispatch=createDispatch(db,config,auth,orders);
-  const payments=createPayments(db,config,orders,auth);
+  const paymentConfig=config.production&&!config.sandboxMode?{...config,mockPayments:false}:config;
+  const payments=createPayments(db,paymentConfig,orders,auth);
   const tracking=createTracking(db,config,orders);
   const support=createSupport(db,config,orders);
   const evaluation=createEval(db,auth,config);
@@ -40,9 +55,35 @@ export async function createSystem(config){
       throw new Error('CORS_ORIGINS must contain valid HTTP(S) origins without paths');
     return url.origin;
   }));
+  let demoSandbox=null;
+  if(config.demoSandboxEnabled){
+    try{
+      demoSandbox=await createSystem({
+        ...config,
+        databaseUrl:config.demoDatabaseUrl,
+        dbOptions:config.demoDbOptions,
+        demoDatabaseUrl:undefined,
+        demoDbOptions:undefined,
+        demoSandboxEnabled:false,
+        demoJwtSecret:undefined,
+        demoWebhookSecret:undefined,
+        jwtSecret:config.demoJwtSecret,
+        webhookSecret:config.demoWebhookSecret,
+        evalEnabled:false,
+        mockPayments:true,
+        demoEnabled:true,
+        adminEmail:undefined,
+        adminPassword:undefined,
+        sandboxMode:true
+      });
+    }catch(error){
+      await db.close();
+      throw error;
+    }
+  }
   const app=express();app.disable('x-powered-by');
   app.use((req,res,next)=>{
-    res.set({'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY'});
+    res.set({'X-Content-Type-Options':'nosniff','Referrer-Policy':'strict-origin-when-cross-origin','X-Frame-Options':'DENY'});
     if(req.path.startsWith('/api/'))res.set('Cache-Control','no-store');
     next();
   });
@@ -71,17 +112,29 @@ export async function createSystem(config){
   // sees the unchanged original bytes.
   app.post('/api/payments/webhook',rateLimit({limit:12000,windowMs:60000,key:req=>req.ip}),
     express.raw({type:'application/json',limit:'64kb',inflate:false}),async(req,res)=>res.json(await payments.handle(req.body,req.get('X-Signature'))));
+  if(demoSandbox)app.use('/sandbox',demoSandbox.app);
   app.use(express.json({limit:'128kb'}));
   const authLimiter=rateLimit({limit:60,windowMs:60000,key:req=>req.ip});
   const evalLimiter=rateLimit({limit:50,windowMs:60000,key:req=>req.ip});
-  app.post('/api/auth/register',authLimiter,async(req,res)=>res.status(201).json(await auth.register(req.body)));
+  const demoLimiter=rateLimit({limit:5,windowMs:60000,key:req=>req.ip});
+  const demoOrderLimiter=rateLimit({limit:10,windowMs:60000,key:req=>req.ip});
+  app.post('/api/auth/register',authLimiter,async(req,res)=>{
+    if(config.sandboxMode)fail(404,'NOT_FOUND','Registration is disabled in the demo sandbox');
+    res.status(201).json(await auth.register(req.body));
+  });
   app.post('/api/auth/login',authLimiter,async(req,res)=>res.json(await auth.login(req.body)));
   app.post('/api/eval/actors',evalLimiter,async(req,res)=>res.json(await evaluation.actors(req.body)));
-  app.post('/api/demo/session',evalLimiter,async(req,res)=>res.json(await evaluation.demo()));
-  app.use('/api',auth.authenticate,rateLimit({limit:1200,windowMs:60000,key:req=>req.actor.id}));
+  app.post('/api/demo/session',config.sandboxMode?demoLimiter:evalLimiter,async(req,res)=>{
+    if(config.production&&!config.sandboxMode)fail(404,'NOT_FOUND','Demo mode is available only through the isolated sandbox');
+    res.json(await evaluation.demo());
+  });
+  app.use('/api',auth.authenticate,rateLimit({
+    limit:config.sandboxMode?120:1200,windowMs:60000,
+    key:req=>config.sandboxMode?req.ip+':'+req.actor.id:req.actor.id
+  }));
   app.get('/api/me',async(req,res)=>res.json({...req.actor,...(req.actor.role==='rider'?{capacity:(await db.get('SELECT capacity FROM riders WHERE id=$1',req.actor.id)).capacity}:{})}));
   app.get('/api/restaurants',async(req,res)=>res.json({restaurants:await db.all("SELECT id,name,lat,lng FROM actors WHERE role='restaurant' ORDER BY name LIMIT 1000")}));
-  app.post('/api/orders',async(req,res)=>{
+  app.post('/api/orders',config.sandboxMode?demoOrderLimiter:(req,res,next)=>next(),async(req,res)=>{
     const result=await orders.create(req.actor,req.body,req.get('Idempotency-Key'));
     res.status(result.replayed?200:201).set('Idempotency-Replayed',String(result.replayed)).json(result.order);
   });
@@ -137,5 +190,15 @@ export async function createSystem(config){
   app.use((req,res)=>fail(404,'NOT_FOUND','Route not found'));
   app.use(errorHandler);
   dispatch.start();
-  return {app,db,auth,orders,dispatch,tracking,support,async close(){dispatch.stop();tracking.close();await db.close();}};
+  return {
+    app,db,auth,orders,dispatch,tracking,support,demoSandbox,
+    async close(){
+      dispatch.stop();tracking.close();
+      try{
+        if(demoSandbox)await demoSandbox.close();
+      }finally{
+        await db.close();
+      }
+    }
+  };
 }

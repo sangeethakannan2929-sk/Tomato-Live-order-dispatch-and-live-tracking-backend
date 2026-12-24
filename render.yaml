@@ -21,6 +21,14 @@ services:
         value: "false"
       - key: ENABLE_DEMO
         value: "false"
+      - key: ENABLE_DEMO_SANDBOX
+        value: "false"
+      - key: DEMO_DATABASE_URL
+        sync: false
+      - key: DEMO_JWT_SECRET
+        generateValue: true
+      - key: DEMO_WEBHOOK_SECRET
+        generateValue: true
       - key: ENABLE_MOCK_PAYMENTS
         value: "false"
       - key: DISPATCH_RADIUS_KM

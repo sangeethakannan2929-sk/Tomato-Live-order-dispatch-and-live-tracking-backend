@@ -1,16 +1,21 @@
-const apiBaseUrl=(import.meta.env?.VITE_API_BASE_URL||'').replace(/\/+$/,'');
-const apiUrl=path=>apiBaseUrl+(path.startsWith('/')?path:'/'+path);
+const sandboxTokenPrefix='sandbox:';
+const apiUrl=(path,sandbox=false)=>(sandbox?'/sandbox':'')+(path.startsWith('/')?path:'/'+path);
 
-export async function api(path,{token,method='GET',body,headers={},signal}={}){
-  const response=await fetch(apiUrl(path),{method,headers:{...(token?{Authorization:'Bearer '+token}:{}),...(body!==undefined?{'Content-Type':'application/json'}:{}),...headers},...(body!==undefined?{body:JSON.stringify(body)}:{}),signal});
+export async function api(path,{token,method='GET',body,headers={},signal,sandbox=false}={}){
+  const isSandbox=sandbox||token?.startsWith(sandboxTokenPrefix);
+  const bearerToken=token?.startsWith(sandboxTokenPrefix)?token.slice(sandboxTokenPrefix.length):token;
+  const response=await fetch(apiUrl(path,isSandbox),{method,headers:{...(bearerToken?{Authorization:'Bearer '+bearerToken}:{}),...(body!==undefined?{'Content-Type':'application/json'}:{}),...headers},...(body!==undefined?{body:JSON.stringify(body)}:{}),signal});
   const data=await response.json().catch(()=>null);
   if(!response.ok)throw new Error(data?.error?.message||'Request failed ('+response.status+')');
   return data;
 }
 export async function track(orderId,token,signal,onData,onConnection){
+  const sandbox=token?.startsWith(sandboxTokenPrefix);
+  const bearerToken=sandbox?token.slice(sandboxTokenPrefix.length):token;
+  const path='/api/orders/'+encodeURIComponent(orderId)+'/track';
   while(!signal.aborted){
     try{
-      const response=await fetch(apiUrl('/api/orders/'+encodeURIComponent(orderId)+'/track'),{headers:{Authorization:'Bearer '+token},signal});
+      const response=await fetch(apiUrl(path,sandbox),{headers:{Authorization:'Bearer '+bearerToken},signal});
       if(!response.ok)throw new Error('Tracking unavailable');
       onConnection(true);
       const reader=response.body.getReader(),decoder=new TextDecoder();

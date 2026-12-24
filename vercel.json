@@ -3,5 +3,38 @@
   "framework": "vite",
   "installCommand": "npm ci",
   "buildCommand": "npm run build",
-  "outputDirectory": "frontend/dist"
+  "outputDirectory": "frontend/dist",
+  "rewrites": [
+    {
+      "source": "/sandbox/:path*",
+      "destination": "https://tomato-live-order-dispatch-and-live.onrender.com/sandbox/:path*"
+    },
+    {
+      "source": "/api/:path*",
+      "destination": "https://tomato-live-order-dispatch-and-live.onrender.com/api/:path*"
+    },
+    {
+      "source": "/docs/:path*",
+      "destination": "https://tomato-live-order-dispatch-and-live.onrender.com/docs/:path*"
+    },
+    {
+      "source": "/healthz",
+      "destination": "https://tomato-live-order-dispatch-and-live.onrender.com/healthz"
+    },
+    {
+      "source": "/readyz",
+      "destination": "https://tomato-live-order-dispatch-and-live.onrender.com/readyz"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        }
+      ]
+    }
+  ]
 }

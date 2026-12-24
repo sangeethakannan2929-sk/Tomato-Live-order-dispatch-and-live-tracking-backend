@@ -5,6 +5,22 @@ const configSchema=z.object({
   customers:z.number().int().min(0).max(1000),near:coords,rider_capacity:z.number().int().min(1).max(10).default(2)
 });
 export function createEval(db,auth,config){
+  async function demoActor({role,name,email,location,capacity=2,online=false}){
+    let actor=await db.get('SELECT id,role,name,password_hash FROM actors WHERE email=$1',email);
+    if(actor){
+      if(actor.role!==role||actor.password_hash)fail(409,'DEMO_ACCOUNT_CONFLICT','Demo account conflicts with existing sandbox data');
+      await db.run('UPDATE actors SET lat=$1,lng=$2 WHERE id=$3',location.lat,location.lng,actor.id);
+      if(role==='rider'){
+        const updated=await db.run(
+          'UPDATE riders SET capacity=$1,lat=$2,lng=$3,last_seen=$4 WHERE id=$5',
+          capacity,location.lat,location.lng,online?Date.now():null,actor.id
+        );
+        if(updated.changes===0)fail(500,'DEMO_DATA_INVALID','Demo rider data is incomplete');
+      }
+      return auth.actorResponse(actor);
+    }
+    return auth.addActor({role,name,email,location,capacity,online});
+  }
   async function actors(body){
     if(!config.evalEnabled)fail(404,'NOT_FOUND','Evaluation hook disabled');
     const data=parse(configSchema,body);
@@ -32,11 +48,23 @@ export function createEval(db,auth,config){
   async function demo(){
     if(!config.demoEnabled)fail(404,'NOT_FOUND','Demo mode disabled');
     const center={lat:13.0067,lng:80.2206};
-    return db.tx(async()=>({
-      customer:await auth.addActor({role:'customer',name:'Demo Customer',location:{lat:13.0271,lng:80.2384}}),
-      restaurant:await auth.addActor({role:'restaurant',name:'Tomato Kitchen',location:center}),
-      rider:await auth.addActor({role:'rider',name:'Demo Rider',location:{lat:13.008,lng:80.221},capacity:2,online:true})
-    }));
+    return db.tx(async()=>{
+      await db.run("SELECT pg_advisory_xact_lock(hashtext('tomato-demo-actors')::bigint)");
+      return {
+        customer:await demoActor({
+          role:'customer',name:'Demo Customer',email:'demo-customer@tomato.invalid',
+          location:{lat:13.0271,lng:80.2384}
+        }),
+        restaurant:await demoActor({
+          role:'restaurant',name:'Tomato Kitchen',email:'demo-restaurant@tomato.invalid',
+          location:center
+        }),
+        rider:await demoActor({
+          role:'rider',name:'Demo Rider',email:'demo-rider@tomato.invalid',
+          location:{lat:13.008,lng:80.221},capacity:2,online:true
+        })
+      };
+    });
   }
   return {actors,demo};
 }

@@ -111,6 +111,129 @@ test('raw HMAC signature, timestamp, amount and replay rejection',async t=>{
   assert.equal(mock.data.received,true);
   assert.equal(mock.data.order.payment_status,'PAID');
 });
+test('disabled mock payment returns its API error',async t=>{
+  const f=await fixture(t,{mockPayments:false});const a=await f.actors();const order=await f.create(a);
+  const response=await f.req('/api/orders/'+order.id+'/mock-pay',{method:'POST',token:a.customers[0].token});
+  assert.equal(response.status,404);
+  assert.equal(response.data.error.message,'Mock payments disabled');
+  assert.equal((await f.req('/api/orders/'+order.id,{token:a.customers[0].token})).data.payment_status,'PENDING');
+});
+test('production never enables mock payments from an environment override',async t=>{
+  const f=await fixture(t,{production:true,mockPayments:true});const a=await f.actors();const order=await f.create(a);
+  const response=await f.req('/api/orders/'+order.id+'/mock-pay',{method:'POST',token:a.customers[0].token});
+  assert.equal(response.status,404);
+  assert.equal(response.data.error.message,'Mock payments disabled');
+  assert.equal((await f.req('/api/orders/'+order.id,{token:a.customers[0].token})).data.payment_status,'PENDING');
+});
+test('production demo endpoint cannot create demo actors in the production database',async t=>{
+  const f=await fixture(t,{production:true,demoEnabled:true});
+  const response=await f.req('/api/demo/session',{method:'POST',body:{}});
+  assert.equal(response.status,404);
+  assert.equal(response.data.error.message,'Demo mode is available only through the isolated sandbox');
+  assert.equal((await f.system.db.get('SELECT COUNT(*) n FROM actors')).n,0);
+});
+test('demo sandbox refuses the production database identity',async()=>{
+  await assert.rejects(createSystem({
+    ...configFromEnv({}),databaseUrl:'postgres://prod@ep-branch.example.com/neondb',
+    demoDatabaseUrl:'postgres://demo@ep-branch-pooler.example.com/neondb',
+    demoSandboxEnabled:true,
+    demoJwtSecret:'isolated-demo-jwt-secret-at-least-32-characters',
+    demoWebhookSecret:'isolated-demo-webhook-secret-at-least-32-characters',
+    jwtSecret:'production-test-secret-at-least-32-characters',
+    webhookSecret:secret
+  }),/separate from DATABASE_URL/);
+});
+test('isolated demo sandbox completes mock payment, dispatch and live tracking without touching production data',async t=>{
+  const production=new PGlite(),sandbox=new PGlite();
+  const system=await createSystem({
+    ...configFromEnv({}),databaseUrl:undefined,
+    dbOptions:{pool:createPglitePool(production,{closeOnEnd:false})},
+    demoDatabaseUrl:'postgres://sandbox.invalid/tomato_demo',
+    demoDbOptions:{pool:createPglitePool(sandbox,{closeOnEnd:false})},
+    demoSandboxEnabled:true,
+    demoJwtSecret:'isolated-demo-jwt-secret-at-least-32-characters',
+    demoWebhookSecret:'isolated-demo-webhook-secret-at-least-32-characters',
+    jwtSecret:'production-test-secret-at-least-32-characters',
+    webhookSecret:secret,mockPayments:false,demoEnabled:false,evalEnabled:false,offerMs:3000
+  });
+  const server=system.app.listen(0,'127.0.0.1');
+  await new Promise(resolve=>server.on('listening',resolve));
+  const base='http://127.0.0.1:'+server.address().port;
+  t.after(async()=>{
+    server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));
+    await system.close();
+    await production.close();
+    await sandbox.close();
+  });
+  async function req(path,{method='GET',token,body,headers={}}={}){
+    const response=await fetch(base+path,{
+      method,
+      headers:{...(token?{Authorization:'Bearer '+token}:{}),...(body!==undefined?{'Content-Type':'application/json'}:{}),...headers},
+      ...(body!==undefined?{body:JSON.stringify(body)}:{})
+    });
+    return {status:response.status,data:await response.json()};
+  }
+  const session=await req('/sandbox/api/demo/session',{method:'POST',body:{}});
+  assert.equal(session.status,200);
+  assert.equal((await req('/api/demo/session',{method:'POST',body:{}})).status,404);
+  assert.equal((await req('/api/orders',{token:session.data.customer.token})).status,401);
+  assert.equal((await system.db.get('SELECT COUNT(*) n FROM actors')).n,0);
+  const actors=session.data;
+  const repeatedSession=await req('/sandbox/api/demo/session',{method:'POST',body:{}});
+  assert.deepEqual(
+    [repeatedSession.data.customer.id,repeatedSession.data.restaurant.id,repeatedSession.data.rider.id],
+    [actors.customer.id,actors.restaurant.id,actors.rider.id]
+  );
+  assert.equal((await system.demoSandbox.db.get('SELECT COUNT(*) n FROM actors')).n,3);
+  const orderResponse=await req('/sandbox/api/orders',{
+    method:'POST',token:actors.customer.token,
+    headers:{'Idempotency-Key':randomUUID()},
+    body:{
+      restaurant_id:actors.restaurant.id,items:[{name:'Rice bowl',quantity:1,price:189}],
+      total:189,pickup:center,dropoff:{lat:13.0271,lng:80.2384}
+    }
+  });
+  assert.equal(orderResponse.status,201);
+  const order=orderResponse.data;
+  assert.equal((await req('/sandbox/api/orders/'+order.id+'/mock-pay',{method:'POST',token:actors.customer.token,body:{}})).status,200);
+  const paid=await req('/sandbox/api/orders',{token:actors.restaurant.token});
+  assert.equal(paid.data.orders[0].payment_status,'PAID');
+  assert.equal((await req('/sandbox/api/orders/'+order.id+'/status',{method:'POST',token:actors.restaurant.token,body:{status:'ACCEPTED'}})).status,200);
+  assert.equal((await req('/sandbox/api/orders/'+order.id+'/status',{method:'POST',token:actors.restaurant.token,body:{status:'READY'}})).status,200);
+  const deadline=Date.now()+5000;let offer;
+  while(!offer&&Date.now()<deadline){
+    const response=await req('/sandbox/api/riders/'+actors.rider.id+'/offers',{token:actors.rider.token});
+    offer=response.data.offers[0];
+    if(!offer)await wait(20);
+  }
+  assert.ok(offer,'ready order should be dispatched to the demo rider');
+  const accepted=await req('/sandbox/api/riders/'+actors.rider.id+'/offers/'+offer.offer_id+'/accept',{
+    method:'POST',token:actors.rider.token,body:{}
+  });
+  assert.equal(accepted.status,200);
+  assert.equal(accepted.data.order.rider_id,actors.rider.id);
+  await req('/sandbox/api/riders/'+actors.rider.id+'/location',{
+    method:'POST',token:actors.rider.token,body:{lat:13.021,lng:80.231}
+  });
+  const controller=new AbortController();t.after(()=>controller.abort());
+  const tracking=await fetch(base+'/sandbox/api/orders/'+order.id+'/track',{
+    headers:{Authorization:'Bearer '+actors.customer.token},signal:controller.signal
+  });
+  assert.equal(tracking.status,200);
+  const reader=tracking.body.getReader(),decoder=new TextDecoder();let buffer='';
+  while(!buffer.includes('\n\n')){
+    const {value,done}=await reader.read();
+    if(done)throw new Error('Sandbox tracking SSE ended before its initial snapshot');
+    buffer+=decoder.decode(value,{stream:true});
+  }
+  const frame=buffer.split('\n').find(line=>line.startsWith('data: '));
+  const snapshot=JSON.parse(frame.slice(6));
+  assert.equal(snapshot.rider_id,actors.rider.id);
+  assert.equal(snapshot.rider_location.lat,13.021);
+  assert.equal((await system.db.get('SELECT COUNT(*) n FROM orders')).n,0);
+  assert.equal((await system.demoSandbox.db.get('SELECT COUNT(*) n FROM orders')).n,1);
+});
 test('READY transaction enqueues only; nearest rider, parallel accept, capacity release and cancellation',async t=>{
   const f=await fixture(t);const a=await f.actors(1,1);const rider=a.riders[0];
   f.system.dispatch.stop();
