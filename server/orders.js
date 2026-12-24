@@ -15,7 +15,7 @@ export function orderJson(row){
   return {
     id:row.id,status:row.status,total:row.total_cents/100,payment_status:row.payment_status,
     restaurant_id:row.restaurant_id,customer_id:row.customer_id,rider_id:row.rider_id,assigned_rider_id:row.rider_id,
-    items:JSON.parse(row.items),pickup:{lat:row.pickup_lat,lng:row.pickup_lng},dropoff:{lat:row.dropoff_lat,lng:row.dropoff_lng},
+    items:typeof row.items==='string'?JSON.parse(row.items):row.items,pickup:{lat:row.pickup_lat,lng:row.pickup_lng},dropoff:{lat:row.dropoff_lat,lng:row.dropoff_lng},
     created_at:iso(row.created_at),updated_at:iso(row.updated_at),ready_at:iso(row.ready_at),
     assigned_at:iso(row.assigned_at),picked_up_at:iso(row.picked_up_at),delivered_at:iso(row.delivered_at)
   };
@@ -39,28 +39,32 @@ function normalizeOrder(body){
   });
 }
 export function createOrders(db,auth){
-  function get(id){const row=db.get('SELECT * FROM orders WHERE id=?',id);if(!row)fail(404,'ORDER_NOT_FOUND','Order not found');return row;}
-  function visible(actor,row){
+  async function get(id,forUpdate=false){
+    const row=await db.get(`SELECT * FROM orders WHERE id=$1${forUpdate?' FOR UPDATE':''}`,id);
+    if(!row)fail(404,'ORDER_NOT_FOUND','Order not found');
+    return row;
+  }
+  async function visible(actor,row){
     if(actor.role==='admin'||actor.id===row.customer_id||actor.id===row.restaurant_id||actor.id===row.rider_id)return;
     // Riders may inspect an order while a live offer is addressed to them.
-    if(actor.role==='rider'&&db.get("SELECT id FROM offers WHERE order_id=? AND rider_id=? AND status='PENDING' AND expires_at>?",row.id,actor.id,Date.now()))return;
+    if(actor.role==='rider'&&await db.get("SELECT id FROM offers WHERE order_id=$1 AND rider_id=$2 AND status='PENDING' AND expires_at>$3",row.id,actor.id,Date.now()))return;
     fail(403,'FORBIDDEN','You cannot access this order');
   }
-  function create(actor,body,key){
+  async function create(actor,body,key){
     auth.requireRole(actor,'customer');
     if(typeof key!=='string'||!key.trim()||key.length>160)fail(400,'IDEMPOTENCY_KEY_REQUIRED','Provide an Idempotency-Key header (1–160 characters)');
     const payload=normalizeOrder(body);
     if(body.customer_id&&body.customer_id!==actor.id)fail(403,'FORBIDDEN','Cannot order for another customer');
     const fingerprint=createHash('sha256').update(JSON.stringify(payload)).digest('hex');
-    return db.tx(()=>{
-      const existing=db.get('SELECT * FROM orders WHERE customer_id=? AND idempotency_key=?',actor.id,key);
+    return db.tx(async()=>{
+      const existing=await db.get('SELECT * FROM orders WHERE customer_id=$1 AND idempotency_key=$2',actor.id,key);
       if(existing){
         if(existing.request_hash!==fingerprint)fail(409,'IDEMPOTENCY_CONFLICT','Idempotency key already used for a different request');
         return {order:orderJson(existing),replayed:true};
       }
-      const restaurant=db.get("SELECT * FROM actors WHERE id=? AND role='restaurant'",payload.restaurant_id);
+      const restaurant=await db.get("SELECT * FROM actors WHERE id=$1 AND role='restaurant'",payload.restaurant_id);
       if(!restaurant)fail(404,'RESTAURANT_NOT_FOUND','Restaurant not found');
-      const customer=db.get('SELECT * FROM actors WHERE id=?',actor.id);
+      const customer=await db.get('SELECT * FROM actors WHERE id=$1',actor.id);
       const pickup=payload.pickup??(restaurant.lat==null?null:{lat:restaurant.lat,lng:restaurant.lng});
       const dropoff=payload.dropoff??(customer.lat==null?null:{lat:customer.lat,lng:customer.lng});
       if(!pickup||!dropoff)fail(400,'LOCATION_REQUIRED','Provide pickup and dropoff coordinates');
@@ -68,16 +72,24 @@ export function createOrders(db,auth){
       if(total===undefined)fail(400,'TOTAL_REQUIRED','Supply total or priced items');
       const totalCents=cents(parse(money,total));
       const id=randomUUID(),now=Date.now();
-      db.run(`INSERT INTO orders(id,customer_id,restaurant_id,status,total_cents,items,pickup_lat,pickup_lng,dropoff_lat,dropoff_lng,created_at,updated_at,idempotency_key,request_hash)
-        VALUES(?,?,?,'PLACED',?,?,?,?,?,?,?,?,?,?)`,id,actor.id,restaurant.id,totalCents,JSON.stringify(payload.items),pickup.lat,pickup.lng,dropoff.lat,dropoff.lng,now,now,key,fingerprint);
-      audit(db,id,'PLACED',now);
-      return {order:orderJson(get(id)),replayed:false};
+      const inserted=await db.run(`INSERT INTO orders(id,customer_id,restaurant_id,status,total_cents,items,pickup_lat,pickup_lng,dropoff_lat,dropoff_lng,created_at,updated_at,idempotency_key,request_hash)
+        VALUES($1,$2,$3,'PLACED',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+        ON CONFLICT(customer_id,idempotency_key) DO NOTHING RETURNING id`,
+      id,actor.id,restaurant.id,totalCents,JSON.stringify(payload.items),pickup.lat,pickup.lng,dropoff.lat,dropoff.lng,now,now,key,fingerprint);
+      if(inserted.changes===0){
+        const concurrent=await db.get('SELECT * FROM orders WHERE customer_id=$1 AND idempotency_key=$2',actor.id,key);
+        if(!concurrent)throw new Error('Idempotency conflict without a committed order');
+        if(concurrent.request_hash!==fingerprint)fail(409,'IDEMPOTENCY_CONFLICT','Idempotency key already used for a different request');
+        return {order:orderJson(concurrent),replayed:true};
+      }
+      await audit(db,id,'PLACED',now);
+      return {order:orderJson(await get(id)),replayed:false};
     });
   }
-  function change(actor,id,body){
+  async function change(actor,id,body){
     const target=parse(z.enum(statuses),typeof body?.status==='string'?body.status.toUpperCase():body?.status);
-    return db.tx(()=>{
-      const order=get(id);visible(actor,order);
+    return db.tx(async()=>{
+      const order=await get(id,true);await visible(actor,order);
       const restaurant=actor.role==='restaurant'&&actor.id===order.restaurant_id;
       const rider=actor.role==='rider'&&actor.id===order.rider_id;
       const admin=actor.role==='admin';
@@ -95,30 +107,30 @@ export function createOrders(db,auth){
       if(target==='ACCEPTED'&&order.payment_status!=='PAID')fail(409,'PAYMENT_REQUIRED','Payment must succeed before restaurant acceptance');
       if(target==='PICKED_UP'&&!order.rider_id)fail(409,'RIDER_REQUIRED','No rider assigned yet');
       const now=Date.now();
-      db.run('UPDATE orders SET status=?,updated_at=? WHERE id=?',target,now,id);
+      await db.run('UPDATE orders SET status=$1,updated_at=$2 WHERE id=$3',target,now,id);
       if(target==='READY'){
-        db.run('UPDATE orders SET ready_at=? WHERE id=?',now,id);
+        await db.run('UPDATE orders SET ready_at=$1 WHERE id=$2',now,id);
         // Transactional enqueue: no lost READY order if the HTTP process crashes.
-        db.run('INSERT INTO jobs(order_id,run_at,round_started_at) VALUES(?,?,?)',id,now,now);
+        await db.run('INSERT INTO jobs(order_id,run_at,round_started_at) VALUES($1,$2,$3)',id,now,now);
       }
-      if(target==='PICKED_UP')db.run('UPDATE orders SET picked_up_at=? WHERE id=?',now,id);
-      if(target==='DELIVERED')db.run('UPDATE orders SET delivered_at=? WHERE id=?',now,id);
+      if(target==='PICKED_UP')await db.run('UPDATE orders SET picked_up_at=$1 WHERE id=$2',now,id);
+      if(target==='DELIVERED')await db.run('UPDATE orders SET delivered_at=$1 WHERE id=$2',now,id);
       if(target==='CANCELLED'){
-        db.run("UPDATE offers SET status='CANCELLED' WHERE order_id=? AND status='PENDING'",id);
-        db.run('DELETE FROM jobs WHERE order_id=?',id);
+        await db.run("UPDATE offers SET status='CANCELLED' WHERE order_id=$1 AND status='PENDING'",id);
+        await db.run('DELETE FROM jobs WHERE order_id=$1',id);
       }
       // Capacity is computed from active orders and pending offers, so no
       // counter can drift. Delivered/cancelled orders no longer occupy a slot.
-      audit(db,id,target,now);
-      return orderJson(get(id));
+      await audit(db,id,target,now);
+      return orderJson(await get(id));
     });
   }
-  function list(actor){
+  async function list(actor){
     let rows;
-    if(actor.role==='admin')rows=db.all('SELECT * FROM orders ORDER BY created_at DESC LIMIT 500');
-    else if(actor.role==='customer')rows=db.all('SELECT * FROM orders WHERE customer_id=? ORDER BY created_at DESC LIMIT 500',actor.id);
-    else if(actor.role==='restaurant')rows=db.all('SELECT * FROM orders WHERE restaurant_id=? ORDER BY created_at DESC LIMIT 500',actor.id);
-    else rows=db.all('SELECT * FROM orders WHERE rider_id=? ORDER BY created_at DESC LIMIT 500',actor.id);
+    if(actor.role==='admin')rows=await db.all('SELECT * FROM orders ORDER BY created_at DESC LIMIT 500');
+    else if(actor.role==='customer')rows=await db.all('SELECT * FROM orders WHERE customer_id=$1 ORDER BY created_at DESC LIMIT 500',actor.id);
+    else if(actor.role==='restaurant')rows=await db.all('SELECT * FROM orders WHERE restaurant_id=$1 ORDER BY created_at DESC LIMIT 500',actor.id);
+    else rows=await db.all('SELECT * FROM orders WHERE rider_id=$1 ORDER BY created_at DESC LIMIT 500',actor.id);
     return rows.map(orderJson);
   }
   return {get,visible,create,change,list};

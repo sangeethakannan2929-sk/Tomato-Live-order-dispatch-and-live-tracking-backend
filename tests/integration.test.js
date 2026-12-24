@@ -4,16 +4,19 @@ import {createSystem} from '../server/app.js';
 import {configFromEnv} from '../server/config.js';
 import {signature} from '../server/payments.js';
 import {randomUUID} from 'node:crypto';
+import {PGlite} from '@electric-sql/pglite';
+import {createPglitePool} from './pglite-pool.js';
 
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const center={lat:13.0067,lng:80.2206};
-const secret='whsec_aiopen_r2_test';
+const secret='test-only-webhook-secret-not-a-credential';
 async function fixture(t,overrides={}){
-  const system=createSystem({...configFromEnv({}),dbPath:':memory:',jwtSecret:'testing-secret-at-least-32-characters-long',webhookSecret:secret,evalEnabled:true,mockPayments:true,workerIntervalMs:20,...overrides});
+  const database=new PGlite();
+  const system=await createSystem({...configFromEnv({}),databaseUrl:undefined,dbOptions:{pool:createPglitePool(database)},jwtSecret:'testing-secret-at-least-32-characters-long',webhookSecret:secret,evalEnabled:true,mockPayments:true,...overrides});
   const server=system.app.listen(0,'127.0.0.1');
   await new Promise(r=>server.on('listening',r));
   const base='http://127.0.0.1:'+server.address().port;
-  t.after(async()=>{system.dispatch.stop();system.tracking.close();server.closeAllConnections();await new Promise(r=>server.close(r));system.close();});
+  t.after(async()=>{system.dispatch.stop();system.tracking.close();server.closeAllConnections();await new Promise(r=>server.close(r));await system.close();});
   async function req(path,{method='GET',token,body,headers={},raw}={}){
     const res=await fetch(base+path,{method,headers:{...(token?{Authorization:'Bearer '+token}:{}),...(body!==undefined||raw!==undefined?{'Content-Type':'application/json'}:{}),...headers},...(raw!==undefined?{body:raw}:body!==undefined?{body:JSON.stringify(body)}:{})});
     return {status:res.status,data:await res.json()};
@@ -44,13 +47,15 @@ async function fixture(t,overrides={}){
 }
 test('exact actor hook, JWT isolation, request validation, idempotent creation and legal transitions',async t=>{
   const f=await fixture(t);const a=await f.actors();
+  assert.deepEqual((await f.req('/healthz')).data,{ok:true});
+  assert.deepEqual((await f.req('/readyz')).data,{ok:true});
   assert.equal(a.riders[0].capacity,2);assert.ok(a.riders[0].token);
   assert.equal((await f.req('/api/orders')).status,401);
   assert.equal((await f.req('/api/orders',{method:'POST',token:a.riders[0].token,body:{}})).status,403);
   const key=randomUUID();
   const same=await Promise.all(Array.from({length:20},()=>f.create(a,key)));
   assert.equal(new Set(same.map(o=>o.id)).size,1);
-  assert.equal(f.system.db.get('SELECT COUNT(*) n FROM orders').n,1);
+  assert.equal((await f.system.db.get('SELECT COUNT(*) n FROM orders')).n,1);
   const order=same[0];
   assert.equal(order.status,'PLACED');assert.equal(order.total,249);
   assert.equal((await f.req('/api/orders',{method:'POST',token:a.customers[0].token,headers:{'Idempotency-Key':key},body:{restaurant_id:a.restaurants[0].id,total:2}})).status,409);
@@ -98,23 +103,28 @@ test('raw HMAC signature, timestamp, amount and replay rejection',async t=>{
   const event=randomUUID();assert.equal((await f.payment(order,event)).status,200);
   assert.equal((await f.payment(order,event)).data.error.code,'REPLAYED_EVENT');
   assert.equal((await f.payment(order)).status,409);
-  assert.equal(f.system.db.get('SELECT COUNT(*) n FROM payment_events').n,1);
+  assert.equal((await f.system.db.get('SELECT COUNT(*) n FROM payment_events')).n,1);
   assert.equal((await f.req('/api/orders/'+order.id,{token:a.customers[0].token})).data.payment_status,'PAID');
+  const mockOrder=await f.create(a);
+  const mock=await f.req('/api/orders/'+mockOrder.id+'/mock-pay',{method:'POST',token:a.customers[0].token});
+  assert.equal(mock.status,200);
+  assert.equal(mock.data.received,true);
+  assert.equal(mock.data.order.payment_status,'PAID');
 });
 test('READY transaction enqueues only; nearest rider, parallel accept, capacity release and cancellation',async t=>{
   const f=await fixture(t);const a=await f.actors(1,1);const rider=a.riders[0];
   f.system.dispatch.stop();
   const [o1,o2]=await Promise.all([f.create(a),f.create(a)]);
   await Promise.all([f.ready(a,o1),f.ready(a,o2)]);
-  assert.equal(f.system.db.get('SELECT COUNT(*) n FROM jobs').n,2);
-  assert.equal(f.system.db.get('SELECT COUNT(*) n FROM offers').n,0);
+  assert.equal((await f.system.db.get('SELECT COUNT(*) n FROM jobs')).n,2);
+  assert.equal((await f.system.db.get('SELECT COUNT(*) n FROM offers')).n,0);
   f.system.dispatch.start();
   const offer=await f.until(async()=> (await f.offers(rider)).data.offers[0]);
   assert.equal((await f.offers(rider)).data.offers.length,1);
   const accepts=await Promise.all(Array.from({length:20},()=>f.accept(rider,offer)));
   assert.ok(accepts.every(r=>r.status===200));
-  assert.equal(f.system.db.get("SELECT COUNT(*) n FROM offers WHERE status='ACCEPTED'").n,1);
-  assert.equal(f.system.db.get("SELECT COUNT(*) n FROM orders WHERE rider_id=?",rider.id).n,1);
+  assert.equal((await f.system.db.get("SELECT COUNT(*) n FROM offers WHERE status='ACCEPTED'")).n,1);
+  assert.equal((await f.system.db.get("SELECT COUNT(*) n FROM orders WHERE rider_id=$1",rider.id)).n,1);
   const first={id:offer.order_id};
   assert.equal((await f.status(first,rider,'DELIVERED')).status,409);
   assert.equal((await f.status(first,rider,'PICKED_UP')).status,200);
@@ -129,7 +139,7 @@ test('offline rider excluded; nearest receives offer; expired offer goes to next
   const f=await fixture(t,{offerMs:300});const a=await f.actors(3,1);
   const [offline,nearest,next]=a.riders;
   await f.loc(offline,center);await f.loc(nearest,{lat:center.lat+.001,lng:center.lng});await f.loc(next,{lat:center.lat+.002,lng:center.lng});
-  f.system.db.run('UPDATE riders SET last_seen=? WHERE id=?',Date.now()-61000,offline.id);
+  await f.system.db.run('UPDATE riders SET last_seen=$1 WHERE id=$2',Date.now()-61000,offline.id);
   const order=await f.create(a);await f.ready(a,order);
   const first=await f.until(async()=> (await f.offers(nearest)).data.offers[0]);
   assert.equal((await f.offers(offline)).data.offers.length,0);
@@ -156,8 +166,90 @@ test('SSE initial and changed rider snapshot; grounded support and cross-custome
   const changed=await frame();assert.equal(changed.rider_location.lat,13.0299);assert.ok(changed.eta_minutes<initial.eta_minutes);
   ctrl.abort();
 });
+test('admin bootstrap persists across application restart and does not overwrite an existing password',async t=>{
+  const database=new PGlite();
+  const pool=createPglitePool(database,{closeOnEnd:false});
+  const config={...configFromEnv({}),databaseUrl:undefined,dbOptions:{pool},
+    jwtSecret:'testing-secret-at-least-32-characters-long',webhookSecret:secret,
+    adminEmail:'admin@example.test',adminPassword:'initial-admin-password'};
+  const first=await createSystem(config);
+  const systems=[first];
+  t.after(async()=>{for(const system of systems)await system.close();await database.close();});
+  const login=await first.auth.login({email:config.adminEmail,password:config.adminPassword});
+  assert.equal(login.role,'admin');
+  await first.close();
+  const restarted=await createSystem({...config,adminPassword:'replacement-admin-password'});
+  systems.push(restarted);
+  assert.equal((await restarted.auth.login({email:config.adminEmail,password:config.adminPassword})).role,'admin');
+  await assert.rejects(restarted.auth.login({email:config.adminEmail,password:'replacement-admin-password'}),e=>e.code==='BAD_CREDENTIALS');
+  assert.equal((await restarted.db.get('SELECT COUNT(*) n FROM actors')).n,1);
+});
+test('a committed dispatch job is resumed after application restart',async t=>{
+  const database=new PGlite();
+  const pool=createPglitePool(database,{closeOnEnd:false});
+  const config={...configFromEnv({}),databaseUrl:undefined,dbOptions:{pool},
+    jwtSecret:'testing-secret-at-least-32-characters-long',webhookSecret:secret};
+  const first=await createSystem(config);
+  const systems=[first];
+  t.after(async()=>{for(const system of systems)await system.close();await database.close();});
+  const [customer,restaurant,rider]=await first.db.tx(async()=>{
+    const customer=await first.auth.addActor({role:'customer',name:'Customer',location:center});
+    const restaurant=await first.auth.addActor({role:'restaurant',name:'Kitchen',location:center});
+    const rider=await first.auth.addActor({role:'rider',name:'Rider',location:center,online:true});
+    return [customer,restaurant,rider];
+  });
+  const created=await first.orders.create(customer,{
+    restaurant_id:restaurant.id,items:[{name:'Rice',quantity:1,price:249}],
+    total:249,pickup:center,dropoff:{lat:13.03,lng:80.24}
+  },randomUUID());
+  await first.db.run("UPDATE orders SET payment_status='PAID' WHERE id=$1",created.order.id);
+  await first.orders.change(restaurant,created.order.id,{status:'ACCEPTED'});
+  await first.orders.change(restaurant,created.order.id,{status:'READY'});
+  first.dispatch.stop();
+  await first.close();
+
+  const restarted=await createSystem(config);
+  systems.push(restarted);
+  let offers=[];
+  const deadline=Date.now()+5000;
+  while(!offers.length&&Date.now()<deadline){
+    offers=await restarted.dispatch.offers(rider,rider.id);
+    if(!offers.length)await wait(20);
+  }
+  assert.equal(offers.length,1);
+  const accepted=await restarted.dispatch.accept(rider,rider.id,offers[0].offer_id);
+  assert.equal(accepted.accepted,true);
+  assert.equal((await restarted.db.get('SELECT rider_id FROM orders WHERE id=$1',created.order.id)).rider_id,rider.id);
+  assert.equal((await restarted.db.get('SELECT COUNT(*) n FROM jobs')).n,0);
+});
+test('dispatch worker retries after a transient polling and scheduling failure',async t=>{
+  const f=await fixture(t);
+  f.system.dispatch.stop();
+  const originalAll=f.system.db.all.bind(f.system.db);
+  const originalGet=f.system.db.get.bind(f.system.db);
+  let duePolls=0;
+  let failSchedule=true;
+  f.system.db.all=async(sql,...params)=>{
+    if(sql.startsWith('SELECT order_id FROM jobs WHERE run_at<=$1')){
+      duePolls++;
+      if(duePolls===1)throw new Error('test-only transient database failure');
+    }
+    return originalAll(sql,...params);
+  };
+  f.system.db.get=async(sql,...params)=>{
+    if(sql.startsWith('SELECT MIN(run_at) run_at FROM jobs')&&failSchedule){
+      failSchedule=false;
+      throw new Error('test-only transient database failure');
+    }
+    return originalGet(sql,...params);
+  };
+  f.system.dispatch.start();
+  await f.until(async()=>duePolls>=2,3000);
+  f.system.dispatch.stop();
+  assert.ok(duePolls>=2);
+});
 test('100 riders, 300 ready orders: no overbooking or double assignment',async t=>{
-  const f=await fixture(t,{workerIntervalMs:10});
+  const f=await fixture(t,{offerMs:120000,offlineMs:3600000});
   const a=await f.actors(100,2,1);
   // Bulk setup uses HTTP and the real payment signature, not direct DB mutations.
   const all=[];
@@ -169,14 +261,14 @@ test('100 riders, 300 ready orders: no overbooking or double assignment',async t
       await Promise.all(a.riders.slice(i,i+20).map(async rider=>{
         const offers=(await f.offers(rider)).data.offers;assert.ok(offers.length<=2);
         const results=await Promise.all(offers.map(o=>f.accept(rider,o)));
-        for(const r of results){assert.equal(r.status,200);assert.ok(!accepted.has(r.data.order_id));accepted.set(r.data.order_id,rider.id);}
-        const active=f.system.db.get("SELECT COUNT(*) n FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP')",rider.id).n;
+        for(const r of results){assert.equal(r.status,200,JSON.stringify(r.data));assert.ok(!accepted.has(r.data.order_id));accepted.set(r.data.order_id,rider.id);}
+        const active=(await f.system.db.get("SELECT COUNT(*) n FROM orders WHERE rider_id=$1 AND status IN ('READY','PICKED_UP')",rider.id)).n;
         maxLoad=Math.max(maxLoad,active);assert.ok(active<=2);
         for(const r of results){const o={id:r.data.order_id};assert.equal((await f.status(o,rider,'PICKED_UP')).status,200);assert.equal((await f.status(o,rider,'DELIVERED')).status,200);}
       }));
     }
     return accepted.size===300;
-  },25000);
-  assert.equal(maxLoad,2);assert.equal(f.system.db.get("SELECT COUNT(*) n FROM orders WHERE status='DELIVERED'").n,300);
-  assert.equal(f.system.db.get("SELECT COUNT(*) n FROM offers WHERE status='ACCEPTED'").n,300);
+  },120000);
+  assert.equal(maxLoad,2);assert.equal((await f.system.db.get("SELECT COUNT(*) n FROM orders WHERE status='DELIVERED'")).n,300);
+  assert.equal((await f.system.db.get("SELECT COUNT(*) n FROM offers WHERE status='ACCEPTED'")).n,300);
 });

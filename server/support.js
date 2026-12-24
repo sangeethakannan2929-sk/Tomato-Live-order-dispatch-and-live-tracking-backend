@@ -2,12 +2,12 @@ import { z } from 'zod';
 import { parse,idSchema,fail } from './http.js';
 import { trackingSnapshot } from './tracking.js';
 
-export function classifyDelay(db,row,config,now=Date.now()){
+export async function classifyDelay(db,row,config,now=Date.now()){
   const age=now-row.updated_at, mins=n=>n*60000;
   const stateAge=now-(row.status==='READY'?row.ready_at:row.status==='PICKED_UP'?row.picked_up_at:row.status==='DELIVERED'?row.delivered_at:row.created_at);
-  const rider=row.rider_id?db.get('SELECT last_seen FROM riders WHERE id=?',row.rider_id):null;
-  const pending=db.get("SELECT id FROM offers WHERE order_id=? AND status='PENDING' AND expires_at>?",row.id,now);
-  const expired=db.get("SELECT COUNT(*) n FROM offers WHERE order_id=? AND status='EXPIRED'",row.id).n;
+  const rider=row.rider_id?await db.get('SELECT last_seen FROM riders WHERE id=$1',row.rider_id):null;
+  const pending=await db.get("SELECT id FROM offers WHERE order_id=$1 AND status='PENDING' AND expires_at>$2",row.id,now);
+  const expired=(await db.get("SELECT COUNT(*) n FROM offers WHERE order_id=$1 AND status='EXPIRED'",row.id)).n;
   const result=(code,late,explanation)=>({code,is_late:!!late,explanation});
   if(row.status==='CANCELLED')return result('CANCELLED',false,'The order was cancelled.');
   if(row.status==='DELIVERED')return result('DELIVERED',false,'The order is marked delivered.');
@@ -55,14 +55,14 @@ export function createSupport(db,config,orders){
     const input=parse(z.object({order_id:idSchema.optional(),question:z.string().trim().min(1).max(1000)}),
       {order_id:body?.order_id??body?.orderId,question:body?.question??body?.message??body?.query});
     let orderId=input.order_id;
-    if(!orderId&&actor.role==='customer')orderId=db.get("SELECT id FROM orders WHERE customer_id=? ORDER BY CASE WHEN status IN ('DELIVERED','CANCELLED') THEN 1 ELSE 0 END,created_at DESC LIMIT 1",actor.id)?.id;
+    if(!orderId&&actor.role==='customer')orderId=(await db.get("SELECT id FROM orders WHERE customer_id=$1 ORDER BY CASE WHEN status IN ('DELIVERED','CANCELLED') THEN 1 ELSE 0 END,created_at DESC LIMIT 1",actor.id))?.id;
     if(!orderId)fail(400,'ORDER_REQUIRED','Provide an order_id');
-    orders.visible(actor,orders.get(orderId));
+    await orders.visible(actor,await orders.get(orderId));
     const router=await chooseTools(input.question,config);
     // Re-check authorization after awaiting network. Tools close over a single
     // authorized order; a model cannot ask for arbitrary IDs or run SQL.
-    const row=orders.get(orderId);orders.visible(actor,row);
-    const snapshot=trackingSnapshot(db,row,config),delay=classifyDelay(db,row,config);
+    const row=await orders.get(orderId);await orders.visible(actor,row);
+    const snapshot=await trackingSnapshot(db,row,config),delay=await classifyDelay(db,row,config);
     const implementations={
       get_order_status:()=>({id:row.id,status:row.status,payment_status:row.payment_status}),
       get_rider_location:()=>({rider_id:snapshot.rider_id,rider_location:snapshot.rider_location,eta_minutes:snapshot.eta_minutes}),

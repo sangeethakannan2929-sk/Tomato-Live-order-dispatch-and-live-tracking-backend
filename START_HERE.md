@@ -1,6 +1,6 @@
 # Start here — Tomato on your Windows laptop
 
-This project is a runnable backend and connected React frontend. It uses Node 24 and a local SQLite data file, so **you do not need to install Redis, PostgreSQL or Docker** to start.
+This project is a runnable backend and connected React frontend. It uses Node 24 and PostgreSQL. Docker Compose can start an isolated local PostgreSQL instance; Redis is not required.
 
 ## 1. Extract and open the project
 
@@ -24,18 +24,22 @@ Node must be version **24 or newer**. If PowerShell says npm.ps1 cannot be loade
 In PowerShell:
 
 ```powershell
-Copy-Item .env.example .env
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 npm ci
+docker compose up -d database
 npm run dev
 ```
 
-In Command Prompt, replace the first command with `copy .env.example .env`.
+Before starting, replace the local placeholders in `.env`: set `POSTGRES_PASSWORD` and the matching `DATABASE_URL` password, plus a unique `JWT_SECRET`, `WEBHOOK_SECRET`, and `ADMIN_PASSWORD`. Keep `.env` ignored and never commit it. The sample values are not production credentials.
+
+In Command Prompt, create `.env` from `.env.example` only if you do not already have one. Set `DATABASE_URL` in the ignored `.env`; do not commit it.
 
 Keep that terminal open. The terminal should show the backend on port 3000 and Vite on port 5173. Open:
 
 - Frontend: http://127.0.0.1:5173
 - Swagger API: http://localhost:3000/docs
 - Health check: http://localhost:3000/healthz
+- Database readiness: http://localhost:3000/readyz
 - OpenAPI JSON: http://localhost:3000/api/openapi.json
 
 If you want to use one server instead, stop dev with Ctrl+C, run `npm run build` then `npm start`, and visit http://localhost:3000.
@@ -50,9 +54,9 @@ If you want to use one server instead, stop dev with Ctrl+C, run `npm run build`
 6. Click **Confirm pickup**. Turn on **Simulate moving towards selected delivery**. You can also change coordinates and click **Send location**.
 7. Return to **Customer** to view the live map, ETA and status. Try the support question **Where is my order?**.
 8. As Rider, click **Confirm delivery**. Return to Customer and verify DELIVERED.
-9. Sign out. To view the admin dashboard, use the LOCAL demo credentials in `.env`: `admin@tomato.local` / `TomatoLocal2026!`. Do not use that password for a public deployment.
+9. Sign out. To view the admin dashboard, use the `ADMIN_EMAIL` and `ADMIN_PASSWORD` you set in the local `.env`. Do not reuse local credentials for a public deployment.
 
-If the demo button is disabled by server config, check that `ENABLE_DEMO=true` and restart.
+If the demo button is disabled by server config, set `ENABLE_DEMO=true` in the local `.env` and restart. Keep demo, evaluation, and mock-payment features disabled in production.
 
 ## 4. Test the backend
 
@@ -62,7 +66,7 @@ Open a second VS Code terminal (you may leave the server running).
 npm test
 ```
 
-The automated tests use their own in-memory databases. They do not alter your demo database.
+The automated tests use separate in-process PostgreSQL databases (PGlite). They do not read `.env`, connect to Neon, or alter your demo database.
 
 To run the simulator on your running local server:
 
@@ -76,7 +80,7 @@ Run a larger case:
 npm run simulate -- --orders 300 --riders 100
 ```
 
-The simulator creates real actors, posts locations, creates orders, signs payment events, marks food ready, polls rider offers, accepts, and progresses orders to delivered. Its trips are accelerated so it can complete in seconds. Use a fresh dedicated test database if other riders may compete for these orders. To switch to a fresh database, stop the server and set `DB_PATH=./data/simulator.sqlite` in `.env`, then restart. Existing demo data is not deleted.
+The simulator creates real actors, posts locations, creates orders, signs payment events, marks food ready, polls rider offers, accepts, and progresses orders to delivered. Its trips are accelerated so it can complete in seconds. Use a separate PostgreSQL database URL for simulator runs if other riders may compete; changing the URL does not delete the existing database.
 
 ## 5. Push to your own GitHub account
 
@@ -100,7 +104,7 @@ Replace YOUR_USERNAME with your actual GitHub username. GitHub may request sign-
 
 ## 6. Deploy
 
-The project has a Dockerfile. Choose an always-on container host with a persistent disk/volume, deploy your GitHub repo, mount a writable volume at `/data`, and configure the production settings in README.md. SQLite is intentional for a single instance; do not deploy on an ephemeral serverless filesystem or run independent database replicas.
+After reviewing and approving the changes, follow the production deployment steps in [README.md](README.md) for Render Free, Neon Free, and Vercel Free. Render Free sleeps during inactivity: queued work remains durable in PostgreSQL but runs again only after the backend wakes; SSE clients may need to reconnect. Do not put database URLs or credentials in source control.
 
 No public repo or live deployment has been created for you. Before submitting, verify the public URL, /docs, /healthz, evaluator actor hook, signed webhook, all status transitions, and SSE tracking. Check that the host will stay running through Jan 31.
 
@@ -111,7 +115,7 @@ Send me the full terminal error (remove real secrets), the command you ran, and 
 - `node` not recognized: restart VS Code after installing Node.
 - Node <24: install the Node 24 LTS version.
 - `EADDRINUSE`: port 3000 already has a process; stop the previous server.
-- JWT_SECRET missing: copy .env.example to .env in the project root.
+- JWT_SECRET missing: copy `.env.example` to `.env`, replace its placeholders, and keep it untracked.
 - `npm ci` network error: check internet/proxy and retry.
 - Map tiles not loading: the Leaflet tiles require access to OpenStreetMap; the API tracking data remains functional.
 - No offer: ensure rider is sending recent pings and is within 8 km of the kitchen; check Rider tab and /docs.

@@ -8,7 +8,7 @@ A full-stack, queue-driven delivery system for the Tomato backend challenge. The
 
 - Four JWT roles: customers, restaurants, riders and admins.
 - Idempotent order placement, legal lifecycle, payment gate and ownership checks.
-- SQLite WAL + R-tree spatial index for latest rider locations; 60 second offline cutoff.
+- PostgreSQL-backed durable data and dispatch queue; indexed coordinate filtering and a 60 second offline cutoff.
 - Durable asynchronous dispatch queue; nearest eligible rider; 30 second offer deadline; slot reservation and atomic acceptance.
 - Authenticated SSE with live rider position, status, and approximate ETA.
 - HMAC-SHA256 raw-body mock payment webhook and unique event ledger.
@@ -19,10 +19,15 @@ A full-stack, queue-driven delivery system for the Tomato backend challenge. The
 ## Local setup (Node.js 24+)
 
 ```powershell
-Copy-Item .env.example .env
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 npm ci
+docker compose up -d database
 npm run dev
 ```
+
+If `.env` already exists, keep it and add/update `DATABASE_URL` there rather than overwriting it. Docker is needed for the provided local PostgreSQL service; alternatively point `DATABASE_URL` at a separate local PostgreSQL instance.
+
+The tracked `.env.example` is a local-only template with placeholders. Set its `POSTGRES_PASSWORD` and matching `DATABASE_URL` password before starting Compose; replace the JWT, webhook, and admin-password placeholders too. Never reuse these local values in a hosted environment, and never commit `.env`.
 
 React dev server: http://127.0.0.1:5173. API and Swagger: http://localhost:3000/docs. Use **Launch connected demo** in the frontend for the role-switching workflow. For command prompt use `copy .env.example .env`; for Linux/macOS use `cp .env.example .env`.
 
@@ -33,9 +38,11 @@ npm run build
 npm start
 ```
 
-Open http://localhost:3000. Both API and frontend are served from one origin. `GET /healthz` is the health probe. The generated build is not checked in; npm build creates it.
+Open http://localhost:3000. Both API and frontend are served from one origin. `GET /healthz` is a database-independent liveness probe; `GET /readyz` checks PostgreSQL connectivity. Keeping Render's frequent health checks on `/healthz` avoids waking Neon just to probe an idle service. The generated build is not checked in; npm build creates it.
 
-Database file: `data/tomato.sqlite`. Keep it with its WAL/SHM files on a writable persistent local volume. Do not commit .env or the data directory.
+The backend uses PostgreSQL through `DATABASE_URL`. For local development, the Compose PostgreSQL service listens on `127.0.0.1:5432`; the sample URL in `.env.example` is local-only. Configure real connection strings only in ignored `.env` or your host's secret environment settings. Do not commit `.env` or a database dump.
+
+The test suite uses isolated in-process PostgreSQL (PGlite) databases and never reads `.env` or `DATABASE_URL`. To copy an existing SQLite database without deleting or modifying it, set `DATABASE_URL` in the protected process environment for the intended target, then run `npm run migrate:sqlite -- .\data\tomato.sqlite`. The one-off importer deliberately does not load `.env`; it refuses a non-empty target.
 
 ## Required API contract
 
@@ -70,7 +77,8 @@ Validation errors may include `error.details` with field paths. Success order ob
 | POST | /api/demo/session | Public only with ENABLE_DEMO=true |
 | GET | /docs | Swagger UI |
 | GET | /api/openapi.json | OpenAPI 3.0 document |
-| GET | /healthz | Health probe |
+| GET | /healthz | Process liveness |
+| GET | /readyz | PostgreSQL readiness |
 
 ### 1. Exact evaluation actor hook
 `POST /api/eval/actors`
@@ -113,14 +121,14 @@ Header:
 X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>
 ```
 
-Required evaluator secret: `whsec_aiopen_r2_test`. Set `WEBHOOK_SECRET` to that value on the evaluation deployment. Signature verification uses unchanged raw bytes, constant-time comparison, 5 minute timestamp tolerance and integer-cent amount matching. Event ID is unique. Forged/stale signatures return 401, amount mismatch 422, event replay 409; already-paid order rejects another event. State and event ledger change together. Mock UI payment signs and passes through the same verification function. No actual payment collection takes place.
+Set `WEBHOOK_SECRET` privately for each environment and configure the payment provider to use the same value. Never use a test fixture secret in a hosted environment. Signature verification uses unchanged raw bytes, constant-time comparison, 5 minute timestamp tolerance and integer-cent amount matching. Event ID is unique. Forged/stale signatures return 401, amount mismatch 422, event replay 409; already-paid order rejects another event. State and event ledger change together. Mock UI payment signs and passes through the same verification function only when `ENABLE_MOCK_PAYMENTS=true`. No actual payment collection or checkout initiation is implemented.
 
 Node signature example (run in project root):
 ```js
 import {createHmac} from 'node:crypto';
 const raw = JSON.stringify({id:'evt_001',type:'payment.succeeded',data:{order_id:'YOUR_ORDER_ID',amount:189}});
 const t = Math.floor(Date.now()/1000);
-const v1 = createHmac('sha256','whsec_aiopen_r2_test').update(t+'.').update(raw).digest('hex');
+const v1 = createHmac('sha256',process.env.WEBHOOK_SECRET).update(t+'.').update(raw).digest('hex');
 const res = await fetch('http://localhost:3000/api/payments/webhook', {
   method:'POST', headers:{'Content-Type':'application/json','X-Signature':`t=${t},v1=${v1}`}, body:raw
 });
@@ -178,53 +186,28 @@ Tests use isolated in-memory databases and accelerated expiry for timeout tests;
 
 Simulator defaults to 200 orders and 100 riders. Run against a dedicated running instance with eval enabled. It posts moving locations, signs real mock webhook events, processes actual HTTP offers, confirms pickup/delivery, and checks unique assignment, max active capacity and final state. Use `--base https://your-host` to test deployment, `--delivery-ms 900` to set accelerated trip interval, `--lat` and `--lng` for another isolated area. Existing online actors may compete; use an isolated test DB. Never run this against a real production service without permission.
 
-## Deploying a public evaluation link
+## Production deployment: Render Free, Neon Free, and Vercel Free
 
-Use one always-on server/container instance with writable persistent disk. This design is intentionally **single-primary SQLite**. It is not suitable for serverless ephemeral storage or independently replicated databases. A provider such as Railway/Render with suitable persistent volume and sufficient uptime can host the Dockerfile; check provider configuration and pricing before selecting it. Do not rely on a service that sleeps longer than offer TTL or drops SSE. Host must remain up through Jan 31.
+The API uses PostgreSQL for durable records and queue state. Keep one Render web-service instance so there is one dispatch worker. The application can run on Render Free with an external Neon PostgreSQL database configured as `DATABASE_URL`; the database is independent of Render's ephemeral filesystem.
 
-For Render, the root-level `render.yaml` is a Blueprint for a single paid Docker web service. It selects the smallest always-on compute plan, one instance, a 1 GB persistent disk at `/data`, and `/healthz` as the health check. It generates `JWT_SECRET` and prompts for a private admin email and password. Review the provider's current pricing before creating the Blueprint; this file does not create or deploy any resources by itself.
+Free services are not always-on: Render can sleep the backend, Neon can scale its compute to zero, dispatch pauses while Render sleeps, and SSE clients may need to reconnect. Free plans do not guarantee continuously timely dispatch or uninterrupted tracking.
 
-### Vercel frontend with Railway backend
+The Render Blueprint defines one Free Docker service, one instance, `/healthz`, and manual deploys. Database migrations run when the backend starts. `ENABLE_EVAL`, `ENABLE_DEMO`, and `ENABLE_MOCK_PAYMENTS` default to false in this production config. Real payments require a separate checkout/provider integration; do not treat the mock route or webhook endpoint as payment collection.
 
-Vercel can host the static Vite frontend, but not this always-on SQLite/dispatch/SSE backend. The root-level `vercel.json` configures the repository-root Vite build and its `frontend/dist` output. Railway can build the backend from the existing root `Dockerfile`.
-
-1. Deploy the repository to Railway using the root `Dockerfile`. Configure `/healthz` as the health check. Add one persistent volume mounted at `/data`, keep one replica, and use an always-on plan. Set `DB_PATH=/data/tomato.sqlite`; provide `JWT_SECRET` (unique random value of at least 32 characters), `WEBHOOK_SECRET`, `ENABLE_EVAL=true`, `ENABLE_DEMO=true` if the public demo is needed, `ENABLE_MOCK_PAYMENTS=true`, and `DISPATCH_RADIUS_KM=8`. Railway supplies `PORT`.
-2. Generate a Railway public HTTPS domain. In the Vercel project, set the Root Directory to the repository root, Framework Preset to Vite, Install Command to `npm ci`, Build Command to `npm run build`, and Output Directory to `frontend/dist`.
-3. Set the Vercel build environment variable `VITE_API_BASE_URL` to the Railway origin only, e.g. `https://your-service.up.railway.app` (no trailing slash and no `/api`). Vite embeds this value at build time; redeploy the frontend after changing it.
-4. On Railway, set `CORS_ORIGINS` to the exact Vercel production origin, e.g. `https://your-project.vercel.app`. Add each preview origin explicitly if previews need API access; do not use `*`. For a custom frontend domain, include its exact HTTPS origin too.
-5. Redeploy the Railway backend after setting variables, then rebuild/redeploy Vercel. Verify `/healthz`, `/docs`, demo/login, and live tracking. Keep the backend at one instance because the database and dispatch worker are single-primary.
+1. **Create the frontend project in Vercel.** Import the approved Git repository and keep the project root at the directory containing `package.json`. `vercel.json` configures the Vite build and `frontend/dist` output. Deploy once to obtain the production `https://<project>.vercel.app` origin; the API base can be set after Render has a service URL.
+2. **Create a separate Neon production branch/database.** Do not use `tomato-test`. Keep the connection string private and use it only as Render's `DATABASE_URL`. Do not copy test actors or test orders into production. For a SQLite import, take a separate backup and follow the documented one-time importer procedure against an empty production target only after review.
+3. **Create the Render service from `render.yaml`.** Set `DATABASE_URL`, `WEBHOOK_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and `CORS_ORIGINS` in Render's protected environment settings. Set `CORS_ORIGINS` to the exact Vercel production origin, with no path or trailing slash. Render generates `JWT_SECRET`. Keep one instance and the three production flags false. Use a unique admin password of at least 12 characters; the bootstrap does not change an existing admin password if the environment value later changes.
+4. **Deploy the backend manually.** On startup, it applies the PostgreSQL schema migration and seeds the admin only if that email is absent. Verify `/healthz`, `/readyz`, `/docs`, and admin login before exposing the frontend. `/healthz` does not wake Neon; `/readyz` checks database connectivity.
+5. **Connect Vercel to the backend.** In Vercel's production environment variables, set only `VITE_API_BASE_URL` to the Render HTTPS origin (for example `https://tomato-live.onrender.com`, without a trailing slash or `/api`) and redeploy the frontend. Do not put database, admin, JWT, or webhook secrets in Vercel; Vite variables prefixed with `VITE_` are public in the browser bundle.
+6. **Verify the live integration.** Check login, order lifecycle, tracking reconnects, and CORS from the production Vercel origin. Configure a real payment provider and its webhook before accepting real payments. Add exact preview origins to `CORS_ORIGINS` only if preview deployments need API access; never use `*`.
 
 For local development, leave `VITE_API_BASE_URL` unset or empty; the Vite dev server proxies `/api`, `/docs`, and `/healthz` to `http://127.0.0.1:3000`. To run Vite against a separately hosted backend, set `VITE_API_BASE_URL` to its origin and configure that backend's `CORS_ORIGINS` with the exact local frontend origin.
-
-1. Push the project to a public GitHub repository (do not commit `.env`). Instructions in START_HERE.md.
-2. In Render, create a Blueprint from that repository and review the plan and disk charges before confirming. Enter a unique admin email and a strong private password when prompted.
-3. Keep the Render service at one instance and retain the persistent disk mounted at `/data`; `DB_PATH=/data/tomato.sqlite` is set in the Blueprint.
-4. For another host, choose a Dockerfile-based service and configure these environment variables:
-
-| Variable | Evaluation deployment |
-|---|---|
-| PORT | Hosting service's assigned port (default 3000) |
-| DB_PATH | /data/tomato.sqlite |
-| JWT_SECRET | Unique random 32+ character secret, never commit |
-| WEBHOOK_SECRET | whsec_aiopen_r2_test (required by company) |
-| ENABLE_EVAL | true (company automated test hook) |
-| ENABLE_DEMO | true if demo needs to be public, otherwise false |
-| ENABLE_MOCK_PAYMENTS | true for demonstration |
-| DISPATCH_RADIUS_KM | 8 |
-| ADMIN_EMAIL | Your unique admin email |
-| ADMIN_PASSWORD | Strong private password, 12+ chars (not local example) |
-| OPENAI_API_KEY | Your private API key, optional but required to demonstrate actual LLM routing |
-| OPENAI_MODEL | gpt-4.1-mini or a tool-capable model available to you |
-
-Generate a JWT secret locally with `node -e "console.log(require('node:crypto').randomBytes(48).toString('hex'))"`.
-5. Set health probe to /healthz and generate HTTPS public domain. Configure any reverse proxy to avoid SSE buffering/timeouts.
-6. Verify the frontend, Swagger (/docs), actor hook, signed payment and streaming endpoint. Run simulator against deployment on a dedicated test database or fresh instance; check uptime. Keep the evaluation hook enabled for graders. In a non-evaluation production deployment disable eval/demo/mock endpoints and rotate the intentionally public test webhook secret.
 
 Optional Docker local:
 ```sh
 docker compose up --build
 ```
-Requires Docker and .env. Compose mounts a volume and uses port 3000.
+Requires Docker and a configured local `.env`. Compose runs the API on port 3000 and stores its PostgreSQL data in a named local volume. The SQLite importer reads an explicitly supplied source file separately; it never changes the source.
 
 **Not published or deployed as part of this source package.** Do not submit links until tested in the real hosting environment.
 
@@ -240,16 +223,16 @@ tomato-delivery/
     auth.js         JWT, passwords, roles
     http.js         validation, error responses, rate limits
     orders.js       state machine and idempotency
-    geo.js          R-tree, Haversine and capacity query
-    dispatch.js     durable job polling, offers, accept
+    geo.js          indexed coordinates, Haversine and capacity query
+    dispatch.js     durable scheduled jobs, offers, accept
     tracking.js     SSE and ETA
     payments.js     HMAC verification, ledger
     support.js      tool routing and delay classification
     eval.js         test and demo actor provisioning
     openapi.js      contract documentation
   frontend/src/     React workspaces and map
-  scripts/          simulator and dev command
-  tests/            integration tests
+  scripts/          simulator, dev command and read-only SQLite importer
+  tests/            isolated PostgreSQL integration and migration tests
   Dockerfile
   docker-compose.yml
   START_HERE.md
@@ -258,4 +241,4 @@ tomato-delivery/
 
 ## Known limitations
 
-Single SQLite primary, no distributed queue or multi-region design. Location history not stored (latest point only). Actual route traffic and dynamic surge/batching optimization not implemented. Offline assigned riders remain assigned instead of risking a double assignment; ops can see the delay and cancel READY orders. No real payment, trusted menu pricing, refund processing, delivery proof, address validation or production onboarding. No real external LLM request tested without a key. The local fallback provides actual grounded tools; it is not an LLM. Rate limits are in-process and reset on restart. Map tiles depend on external OpenStreetMap connectivity. The public evaluation actor endpoint is intentionally gated by environment, not authentication, as required; disable after evaluation.
+Single PostgreSQL primary, no distributed queue or multi-region design. Location history not stored (latest point only). Actual route traffic and dynamic surge/batching optimization not implemented. Offline assigned riders remain assigned instead of risking a double assignment; ops can see the delay and cancel READY orders. No real payment, trusted menu pricing, refund processing, delivery proof, address validation or production onboarding. No real external LLM request tested without a key. The local fallback provides actual grounded tools; it is not an LLM. Rate limits are in-process and reset on restart. Map tiles depend on external OpenStreetMap connectivity. The public evaluation actor endpoint is intentionally gated by environment, not authentication, as required; disable after evaluation.

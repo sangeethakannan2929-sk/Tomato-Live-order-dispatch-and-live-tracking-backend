@@ -6,9 +6,26 @@ services:
     env_file: .env
     environment:
       PORT: "3000"
-      DB_PATH: /data/tomato.sqlite
+      DATABASE_URL: "postgresql://tomato:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@database:5432/tomato"
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+  database:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+      POSTGRES_DB: tomato
+    ports:
+      - "127.0.0.1:5432:5432"
     volumes:
-      - tomato-data:/data
+      - tomato-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato -d tomato"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 volumes:
-  tomato-data:
+  tomato-postgres-data:

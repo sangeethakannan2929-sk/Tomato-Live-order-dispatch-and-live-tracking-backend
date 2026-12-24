@@ -3,9 +3,9 @@ import { orderJson } from './orders.js';
 
 // Road distance is approximated by 1.25 x air distance, at 22 km/h.
 // Never report a fresh ETA for a rider with a stale ping.
-export function trackingSnapshot(db,row,config,now=Date.now()){
+export async function trackingSnapshot(db,row,config,now=Date.now()){
   const order=orderJson(row);
-  const rider=row.rider_id?db.get('SELECT id,lat,lng,last_seen FROM riders WHERE id=?',row.rider_id):null;
+  const rider=row.rider_id?await db.get('SELECT id,lat,lng,last_seen FROM riders WHERE id=$1',row.rider_id):null;
   const online=!!rider&&rider.last_seen!=null&&rider.last_seen>now-config.offlineMs;
   const location=rider?.lat!=null?{lat:rider.lat,lng:rider.lng,last_seen:new Date(rider.last_seen).toISOString(),online}:null;
   let eta=null;
@@ -23,12 +23,12 @@ export function trackingSnapshot(db,row,config,now=Date.now()){
 export function createTracking(db,config,orders){
   const channels=new Map();
   const write=(res,snap)=>res.write('data: '+JSON.stringify({...snap,server_time:new Date().toISOString()})+'\n\n');
-  function subscribe(req,res){
-    const row=orders.get(req.params.id);
-    orders.visible(req.actor,row);
+  async function subscribe(req,res){
+    const row=await orders.get(req.params.id);
+    await orders.visible(req.actor,row);
     // Offer-only visibility is not sufficient for a long-lived subscription.
     if(req.actor.role==='rider'&&req.actor.id!==row.rider_id){res.status(403).json({error:{code:'FORBIDDEN',message:'Only the assigned rider can track this order'}});return;}
-    const id=row.id,snap=trackingSnapshot(db,row,config);
+    const id=row.id,snap=await trackingSnapshot(db,row,config);
     res.status(200).set({'Content-Type':'text/event-stream','Cache-Control':'no-cache, no-transform','Connection':'keep-alive','X-Accel-Buffering':'no'});
     res.flushHeaders();
     let channel=channels.get(id);
@@ -40,12 +40,17 @@ export function createTracking(db,config,orders){
     res.on('close',close);
   }
   let lastBeat=Date.now();
-  const timer=setInterval(()=>{
+  let refreshing=false;
+  const timer=setInterval(async()=>{
+    if(refreshing)return;
+    refreshing=true;
     const heartbeat=Date.now()-lastBeat>=15000;
     if(heartbeat)lastBeat=Date.now();
-    for(const [id,channel] of channels){
-      try{
-        const snap=trackingSnapshot(db,orders.get(id),config);
+    try{
+      for(const [id,channel] of channels){
+        try{
+        const row=await orders.get(id);
+        const snap=await trackingSnapshot(db,row,config);
         const encoded=JSON.stringify(snap);
         const changed=encoded!==channel.last;
         if(changed)channel.last=encoded;
@@ -54,10 +59,14 @@ export function createTracking(db,config,orders){
           if(changed)write(client,snap);
           else if(heartbeat)client.write(': heartbeat\n\n');
         }
-      }catch(e){
-        for(const client of channel.clients)client.end();
-        channels.delete(id);
+        }catch(e){
+          console.error('Tracking stream refresh failed',e.message);
+          for(const client of channel.clients)client.end();
+          channels.delete(id);
+        }
       }
+    }finally{
+      refreshing=false;
     }
   },500);
   timer.unref();

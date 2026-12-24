@@ -21,26 +21,31 @@ export function createPayments(db,config,orders,auth){
     const actual=Buffer.from(hashes[0].slice(3),'hex');
     if(!timingSafeEqual(expected,actual))fail(401,'INVALID_SIGNATURE','Webhook signature mismatch');
   }
-  function handle(raw,header){
+  async function handle(raw,header){
     verify(raw,header);
     let event;
     try{event=JSON.parse(raw.toString('utf8'));}catch{fail(400,'INVALID_JSON','Invalid webhook JSON');}
     event=parse(eventSchema,event);
-    return db.tx(()=>{
-      if(db.get('SELECT id FROM payment_events WHERE id=?',event.id))fail(409,'REPLAYED_EVENT','This payment event was already processed');
-      const order=orders.get(event.data.order_id);
+    return db.tx(async()=>{
+      if(await db.get('SELECT id FROM payment_events WHERE id=$1',event.id))fail(409,'REPLAYED_EVENT','This payment event was already processed');
+      const order=await db.get('SELECT * FROM orders WHERE id=$1 FOR UPDATE',event.data.order_id);
+      if(!order)fail(404,'ORDER_NOT_FOUND','Order not found');
       if(cents(event.data.amount)!==order.total_cents)fail(422,'AMOUNT_MISMATCH','Payment amount does not match order total');
       if(order.status!=='PLACED'||order.payment_status==='PAID')fail(409,'PAYMENT_NOT_PENDING','Order is no longer awaiting payment');
       const now=Date.now();
-      db.run('INSERT INTO payment_events VALUES(?,?,?,?)',event.id,order.id,order.total_cents,now);
-      db.run("UPDATE orders SET payment_status='PAID',updated_at=? WHERE id=?",now,order.id);
-      audit(db,order.id,'PAYMENT_SUCCEEDED',now);
-      return {received:true,order:orderJson(orders.get(order.id))};
+      const inserted=await db.run(
+        'INSERT INTO payment_events(id,order_id,amount_cents,processed_at) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING RETURNING id',
+        event.id,order.id,order.total_cents,now
+      );
+      if(inserted.changes===0)fail(409,'REPLAYED_EVENT','This payment event was already processed');
+      await db.run("UPDATE orders SET payment_status='PAID',updated_at=$1 WHERE id=$2",now,order.id);
+      await audit(db,order.id,'PAYMENT_SUCCEEDED',now);
+      return {received:true,order:orderJson(await orders.get(order.id))};
     });
   }
-  function mock(actor,id){
+  async function mock(actor,id){
     if(!config.mockPayments)fail(404,'NOT_FOUND','Mock payments disabled');
-    auth.requireRole(actor,'customer');const order=orders.get(id);orders.visible(actor,order);
+    auth.requireRole(actor,'customer');const order=await orders.get(id);await orders.visible(actor,order);
     if(order.payment_status==='PAID')return {received:true,order:orderJson(order)};
     const raw=Buffer.from(JSON.stringify({id:'mock_'+randomUUID(),type:'payment.succeeded',data:{order_id:id,amount:order.total_cents/100}}));
     return handle(raw,signature(config.webhookSecret,raw));

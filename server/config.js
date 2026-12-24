@@ -1,7 +1,7 @@
 export function configFromEnv(env = process.env) {
   return {
     port: Number(env.PORT || 3000),
-    dbPath: env.DB_PATH || './data/tomato.sqlite',
+    databaseUrl: env.DATABASE_URL,
     jwtSecret: env.JWT_SECRET,
     webhookSecret: env.WEBHOOK_SECRET,
     evalEnabled: env.ENABLE_EVAL === 'true',
@@ -11,7 +11,6 @@ export function configFromEnv(env = process.env) {
     radiusKm: Number(env.DISPATCH_RADIUS_KM || 8),
     offerMs: 30000,
     offlineMs: 60000,
-    workerIntervalMs: 150,
     openaiKey: env.OPENAI_API_KEY,
     openaiModel: env.OPENAI_MODEL || 'gpt-4.1-mini',
     adminEmail: env.ADMIN_EMAIL,
