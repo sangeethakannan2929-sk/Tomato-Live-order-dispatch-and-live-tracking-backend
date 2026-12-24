@@ -24,32 +24,205 @@ export async function classifyDelay(db,row,config,now=Date.now()){
 }
 
 const toolNames=['get_order_status','get_rider_location','classify_delay'];
+const toolDescriptions={
+  get_order_status:'Read the actual status and payment state for this authorized order.',
+  get_rider_location:'Read the current rider location, online status and estimated travel time.',
+  classify_delay:'Read the evidence-backed delay category for the order.'
+};
 const tools=toolNames.map(name=>({
   type:'function',
-  function:{name,description:{get_order_status:'Read the actual status and payment state for this authorized order.',get_rider_location:'Read the current rider location, online status and estimated travel time.',classify_delay:'Read the evidence-backed delay category for the order.'}[name],parameters:{type:'object',properties:{},additionalProperties:false},strict:true}
+  function:{
+    name,
+    description:toolDescriptions[name],
+    parameters:{type:'object',properties:{},required:[],additionalProperties:false}
+  }
 }));
-async function chooseTools(question,config){
-  // Optional model call: the model chooses tools, never supplies order facts.
-  // The actual response is rendered from validated tool outputs below.
-  if(!config.openaiKey)return {names:toolNames,mode:'local-tool-router'};
-  try{
-    const response=await fetch('https://api.openai.com/v1/chat/completions',{
-      method:'POST',
-      headers:{'Content-Type':'application/json',Authorization:'Bearer '+config.openaiKey},
-      signal:AbortSignal.timeout(8000),
-      body:JSON.stringify({model:config.openaiModel,messages:[
-        {role:'system',content:'You route food delivery support requests to functions. Always call get_order_status, get_rider_location and classify_delay. Do not write a factual answer yourself.'},
-        {role:'user',content:question}
-      ],tools,tool_choice:'required',parallel_tool_calls:true})
-    });
-    if(!response.ok)throw new Error('Provider unavailable');
-    const data=await response.json();
-    const chosen=data.choices?.[0]?.message?.tool_calls?.map(c=>c.function?.name).filter(n=>toolNames.includes(n))||[];
-    if(!chosen.length)throw new Error('No supported tools returned');
-    // Mandatory facts are retrieved even if the model requests only a subset.
-    return {names:[...new Set([...chosen,...toolNames])],mode:'llm-tool-router'};
-  }catch{return {names:toolNames,mode:'local-tool-router'};}
+const isRecord=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+
+class ProviderError extends Error {
+  constructor(reason){super(reason);this.reason=reason;}
 }
+
+function completionsUrl(baseUrl){
+  let url;
+  try{url=new URL(baseUrl||'https://api.openai.com/v1');}
+  catch{throw new ProviderError('provider_configuration_invalid');}
+  const hostname=url.hostname.replace(/^\[|\]$/g,'').toLowerCase();
+  const localHttp=url.protocol==='http:'&&['localhost','127.0.0.1','::1'].includes(hostname);
+  if((url.protocol!=='https:'&&!localHttp)||url.username||url.password||url.search||url.hash)
+    throw new ProviderError('provider_configuration_invalid');
+  url.pathname=url.pathname.replace(/\/+$/,'')+'/chat/completions';
+  return url.toString();
+}
+
+async function requestCompletion(config,messages,options={}){
+  if(!config.aiApiKey)throw new ProviderError('provider_not_configured');
+  const url=completionsUrl(config.aiBaseUrl);
+  let response;
+  try{
+    response=await fetch(url,{
+      method:'POST',
+      headers:{'Content-Type':'application/json',Authorization:'Bearer '+config.aiApiKey},
+      signal:AbortSignal.timeout(8000),
+      body:JSON.stringify({model:config.aiModel||'gpt-4.1-mini',messages,...options})
+    });
+  }catch{
+    throw new ProviderError('provider_unavailable');
+  }
+  if(!response.ok)throw new ProviderError('provider_http_error');
+  let payload;
+  try{payload=await response.json();}
+  catch{throw new ProviderError('provider_response_invalid');}
+  const message=payload?.choices?.[0]?.message;
+  if(!isRecord(message))throw new ProviderError('provider_response_invalid');
+  return message;
+}
+
+function parseToolCalls(message){
+  const calls=message.tool_calls;
+  if(!Array.isArray(calls)||!calls.length||calls.length>toolNames.length)
+    throw new ProviderError('provider_tool_calls_invalid');
+  const ids=new Set(),names=new Set();
+  return calls.map(call=>{
+    const id=call?.id,name=call?.function?.name;
+    if(typeof id!=='string'||!id||ids.has(id)||!toolNames.includes(name)||names.has(name)||call.type!=='function')
+      throw new ProviderError('provider_tool_calls_invalid');
+    let args;
+    try{
+      args=typeof call.function.arguments==='string'
+        ?JSON.parse(call.function.arguments||'{}')
+        :call.function.arguments??{};
+    }catch{throw new ProviderError('provider_tool_arguments_invalid');}
+    if(!isRecord(args)||Object.keys(args).length)
+      throw new ProviderError('provider_tool_arguments_invalid');
+    ids.add(id);names.add(name);
+    return {id,type:'function',function:{name,arguments:'{}'}};
+  });
+}
+
+function canonicalJson(value){
+  if(Array.isArray(value))return '['+value.map(canonicalJson).join(',')+']';
+  if(isRecord(value))return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonicalJson(value[key])).join(',')+'}';
+  return JSON.stringify(value);
+}
+
+function expectedSummary(results,toolsUsed){
+  const status=results.get_order_status;
+  const location=results.get_rider_location;
+  const delay=results.classify_delay;
+  const point=location?.rider_location;
+  return {
+    tools_used:toolsUsed,
+    status:status?.status??null,
+    payment_status:status?.payment_status??null,
+    rider_location:point?{lat:point.lat,lng:point.lng,online:point.online}:null,
+    eta_minutes:location?.eta_minutes??null,
+    delay_reason:delay?.code??null,
+    delay_explanation:delay?.explanation??null
+  };
+}
+
+function validateProviderSummary(message,expected){
+  if(typeof message.content!=='string')throw new ProviderError('provider_summary_invalid');
+  let actual;
+  try{actual=JSON.parse(message.content);}
+  catch{throw new ProviderError('provider_summary_invalid');}
+  if(!isRecord(actual)||canonicalJson(actual)!==canonicalJson(expected))
+    throw new ProviderError('provider_summary_mismatch');
+}
+
+function toolImplementations(db,row,config){
+  return {
+    get_order_status:async()=>({id:row.id,status:row.status,payment_status:row.payment_status}),
+    get_rider_location:async()=>{
+      const snapshot=await trackingSnapshot(db,row,config);
+      return {rider_id:snapshot.rider_id,rider_location:snapshot.rider_location,eta_minutes:snapshot.eta_minutes};
+    },
+    classify_delay:async()=>classifyDelay(db,row,config)
+  };
+}
+
+async function executeTools(names,implementations){
+  const results={};
+  for(const name of names)results[name]=await implementations[name]();
+  return results;
+}
+
+function groundedAnswer(question,results){
+  const status=results.get_order_status;
+  const location=results.get_rider_location;
+  const delay=results.classify_delay;
+  const parts=[];
+  if(status)parts.push(`Order status: ${status.status}; payment status: ${status.payment_status}.`);
+  else parts.push('Order status and payment status were not retrieved.');
+  if(delay)parts.push(`${delay.explanation} (Delay reason: ${delay.code}.)`);
+  else parts.push('The delay reason was not retrieved.');
+  if(location){
+    if(location.rider_location){
+      const point=location.rider_location;
+      parts.push(`Rider location: ${point.lat}, ${point.lng} (${point.online?'online':'offline'}).`);
+    }else parts.push('Rider location is not available yet.');
+    if(status?.status==='DELIVERED')parts.push('Delivery is complete.');
+    else if(location.eta_minutes===null)parts.push('A reliable rider ETA is not available yet.');
+    else parts.push(`Estimated arrival: about ${location.eta_minutes} minute${location.eta_minutes===1?'':'s'} (distance-based estimate).`);
+  }else parts.push('Rider location and ETA were not retrieved.');
+  const lateQuestion=/late|delay|taking|long|why/i.test(question);
+  const prefix=lateQuestion&&delay
+    ?(delay.is_late?'The order has passed a configured delay threshold. ':'There is no confirmed overdue threshold for this order yet. ')
+    :'';
+  return (prefix+parts.join(' ')).trim();
+}
+
+function supportResponse({orderId,question,results,toolsUsed,mode,fallbackReason}){
+  const status=results.get_order_status;
+  const location=results.get_rider_location;
+  const delay=results.classify_delay;
+  const response={
+    answer:groundedAnswer(question,results),
+    order_id:orderId,
+    status:status?.status??null,
+    payment_status:status?.payment_status??null,
+    rider_location:location?.rider_location??null,
+    eta_minutes:location?.eta_minutes??null,
+    delay_reason:delay?.code??null,
+    delay:delay??null,
+    tools_used:toolsUsed,
+    mode,
+    tool_results:results
+  };
+  if(fallbackReason){
+    response.fallback_mode='deterministic';
+    response.fallback_reason=fallbackReason;
+  }
+  return response;
+}
+
+async function modelToolCycle(question,config,getImplementations,state){
+  const system='You are a food-delivery support tool router. Select only the provided tools needed to answer the customer. For a complete order update, call get_order_status, get_rider_location and classify_delay. Tool arguments must be empty. Do not answer from memory. After tool results arrive, return only a JSON object with exactly the fields tools_used, status, payment_status, rider_location, eta_minutes, delay_reason, and delay_explanation. Copy only facts from the tool results. Use null for facts whose tool was not called or returned no value. Do not infer or add facts.';
+  const messages=[{role:'system',content:system},{role:'user',content:question}];
+  const first=await requestCompletion(config,messages,{tools,tool_choice:'required',parallel_tool_calls:true});
+  const calls=parseToolCalls(first);
+  const names=calls.map(call=>call.function.name);
+  const implementations=await getImplementations();
+  const results=await executeTools(names,implementations);
+  state.names=names;
+  state.results=results;
+  const toolMessages=calls.map(call=>({
+    role:'tool',
+    tool_call_id:call.id,
+    name:call.function.name,
+    content:JSON.stringify(results[call.function.name])
+  }));
+  const followupMessages=[
+    ...messages,
+    {role:'assistant',content:null,tool_calls:calls},
+    ...toolMessages
+  ];
+  const final=await requestCompletion(config,followupMessages);
+  validateProviderSummary(final,expectedSummary(results,names));
+  return {results,names};
+}
+
 export function createSupport(db,config,orders){
   async function ask(actor,body){
     const input=parse(z.object({order_id:idSchema.optional(),question:z.string().trim().min(1).max(1000)}),
@@ -58,24 +231,32 @@ export function createSupport(db,config,orders){
     if(!orderId&&actor.role==='customer')orderId=(await db.get("SELECT id FROM orders WHERE customer_id=$1 ORDER BY CASE WHEN status IN ('DELIVERED','CANCELLED') THEN 1 ELSE 0 END,created_at DESC LIMIT 1",actor.id))?.id;
     if(!orderId)fail(400,'ORDER_REQUIRED','Provide an order_id');
     await orders.visible(actor,await orders.get(orderId));
-    const router=await chooseTools(input.question,config);
-    // Re-check authorization after awaiting network. Tools close over a single
-    // authorized order; a model cannot ask for arbitrary IDs or run SQL.
-    const row=await orders.get(orderId);await orders.visible(actor,row);
-    const snapshot=await trackingSnapshot(db,row,config),delay=await classifyDelay(db,row,config);
-    const implementations={
-      get_order_status:()=>({id:row.id,status:row.status,payment_status:row.payment_status}),
-      get_rider_location:()=>({rider_id:snapshot.rider_id,rider_location:snapshot.rider_location,eta_minutes:snapshot.eta_minutes}),
-      classify_delay:()=>delay
-    };
-    const results={};
-    for(const name of router.names)results[name]=implementations[name]();
-    const status=results.get_order_status,location=results.get_rider_location,reason=results.classify_delay;
-    const lateQuestion=/late|delay|taking|long|why/i.test(input.question);
-    const etaText=location.eta_minutes===null?'A reliable rider ETA is not available yet.':status.status==='DELIVERED'?'Delivery is complete.':`Estimated arrival: about ${location.eta_minutes} minute${location.eta_minutes===1?'':'s'} (distance-based estimate).`;
-    const prefix=lateQuestion?(reason.is_late?'The order has passed a configured delay threshold. ':'There is no confirmed overdue threshold for this order yet. '):'';
-    return {answer:`${prefix}Order status: ${status.status}. ${reason.explanation} ${['CANCELLED','DELIVERED'].includes(status.status)?'':etaText}`.trim(),
-      order_id:orderId,status:status.status,eta_minutes:location.eta_minutes,delay_reason:reason.code,delay:reason,tools_used:router.names,mode:router.mode,tool_results:results};
+    if(!config.aiApiKey){
+      const row=await orders.get(orderId);await orders.visible(actor,row);
+      const names=toolNames.slice(),results=await executeTools(names,toolImplementations(db,row,config));
+      return supportResponse({orderId,question:input.question,results,toolsUsed:names,mode:'local-tool-router',fallbackReason:'provider_not_configured'});
+    }
+    const state={names:[],results:null};
+    try{
+      const cycle=await modelToolCycle(input.question,config,async()=>{
+        // Recheck ownership after the provider request; the model cannot choose another order.
+        const row=await orders.get(orderId);await orders.visible(actor,row);
+        return toolImplementations(db,row,config);
+      },state);
+      return supportResponse({orderId,question:input.question,results:cycle.results,toolsUsed:cycle.names,mode:'llm-tool-router'});
+    }catch(error){
+      if(!(error instanceof ProviderError))throw error;
+      let names=state.names,results=state.results;
+      if(!results){
+        const row=await orders.get(orderId);await orders.visible(actor,row);
+        names=toolNames.slice();
+        results=await executeTools(names,toolImplementations(db,row,config));
+      }
+      return supportResponse({
+        orderId,question:input.question,results,toolsUsed:names,
+        mode:'local-tool-router',fallbackReason:error.reason
+      });
+    }
   }
   return {ask};
 }

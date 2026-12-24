@@ -4,12 +4,68 @@ import {createSystem} from '../server/app.js';
 import {configFromEnv} from '../server/config.js';
 import {signature} from '../server/payments.js';
 import {randomUUID} from 'node:crypto';
+import {createServer} from 'node:http';
 import {PGlite} from '@electric-sql/pglite';
 import {createPglitePool} from './pglite-pool.js';
 
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const center={lat:13.0067,lng:80.2206};
 const secret='test-only-webhook-secret-not-a-credential';
+const supportToolNames=['get_order_status','get_rider_location','classify_delay'];
+
+async function mockProvider(t,respond){
+  const calls=[],failures=[];
+  const server=createServer(async(req,res)=>{
+    let raw='';
+    try{
+      for await(const chunk of req)raw+=chunk;
+      const request={path:req.url,headers:req.headers,body:JSON.parse(raw)};
+      calls.push(request);
+      const result=await respond(request,calls.length);
+      res.writeHead(result.status||200,{'Content-Type':'application/json'});
+      res.end(JSON.stringify(result.status&&result.status!==200
+        ?{error:'mock provider failure'}
+        :{choices:[{message:result.message}]}));
+    }catch(error){
+      failures.push(error);
+      if(!res.headersSent){res.writeHead(500,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'mock provider failed'}));}
+    }
+  });
+  server.listen(0,'127.0.0.1');
+  await new Promise(resolve=>server.once('listening',resolve));
+  t.after(async()=>{
+    server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));
+  });
+  return {baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',calls,failures};
+}
+
+function providerToolCallMessage(names){
+  return {
+    role:'assistant',
+    content:null,
+    tool_calls:names.map(name=>({
+      id:'call_'+name,type:'function',function:{name,arguments:'{}'}
+    }))
+  };
+}
+
+function summaryFromProviderRequest(request){
+  const messages=request.body.messages.filter(message=>message.role==='tool');
+  const results=Object.fromEntries(messages.map(message=>[message.name,JSON.parse(message.content)]));
+  const status=results.get_order_status,location=results.get_rider_location,delay=results.classify_delay;
+  const point=location?.rider_location;
+  return {
+    tools_used:messages.map(message=>message.name),
+    status:status?.status??null,
+    payment_status:status?.payment_status??null,
+    rider_location:point?{lat:point.lat,lng:point.lng,online:point.online}:null,
+    eta_minutes:location?.eta_minutes??null,
+    delay_reason:delay?.code??null,
+    delay_explanation:delay?.explanation??null
+  };
+}
+
 async function fixture(t,overrides={}){
   const database=new PGlite();
   const system=await createSystem({...configFromEnv({}),databaseUrl:undefined,dbOptions:{pool:createPglitePool(database)},jwtSecret:'testing-secret-at-least-32-characters-long',webhookSecret:secret,evalEnabled:true,mockPayments:true,...overrides});
@@ -276,6 +332,9 @@ test('SSE initial and changed rider snapshot; grounded support and cross-custome
   const f=await fixture(t);const a=await f.actors(1);const order=await f.create(a);
   const support=await f.req('/api/support/ask',{method:'POST',token:a.customers[0].token,body:{order_id:order.id,question:'Why is it late?'}});
   assert.equal(support.data.status,'PLACED');assert.equal(support.data.delay_reason,'PAYMENT_PENDING');assert.equal(support.data.tools_used.length,3);
+  assert.equal(support.data.mode,'local-tool-router');
+  assert.equal(support.data.fallback_mode,'deterministic');
+  assert.equal(support.data.fallback_reason,'provider_not_configured');
   assert.equal((await f.req('/api/support/ask',{method:'POST',token:a.customers[1].token,body:{order_id:order.id,question:'Where?'}})).status,403);
   await f.ready(a,order);const rider=a.riders[0];
   const offer=await f.until(async()=> (await f.offers(rider)).data.offers[0]);await f.accept(rider,offer);await f.status(order,rider,'PICKED_UP');
@@ -288,6 +347,148 @@ test('SSE initial and changed rider snapshot; grounded support and cross-custome
   await f.loc(rider,{lat:13.0299,lng:80.2399});
   const changed=await frame();assert.equal(changed.rider_location.lat,13.0299);assert.ok(changed.eta_minutes<initial.eta_minutes);
   ctrl.abort();
+});
+test('AI support completes a provider-mocked tool-call cycle and validates grounded facts',async t=>{
+  const provider=await mockProvider(t,(request,count)=>{
+    if(count===1)return {message:providerToolCallMessage(supportToolNames)};
+    return {message:{role:'assistant',content:JSON.stringify(summaryFromProviderRequest(request))}};
+  });
+  const f=await fixture(t,{aiApiKey:'mock-provider-key',aiBaseUrl:provider.baseUrl,aiModel:'mock-support-model'});
+  const a=await f.actors(1);const order=await f.create(a);
+  await f.ready(a,order);
+  const rider=a.riders[0],offer=await f.until(async()=> (await f.offers(rider)).data.offers[0]);
+  assert.equal((await f.accept(rider,offer)).status,200);
+  assert.equal((await f.status(order,rider,'PICKED_UP')).status,200);
+  const point={lat:13.025,lng:80.235};
+  assert.equal((await f.loc(rider,point)).status,200);
+  const response=await f.req('/api/support/ask',{
+    method:'POST',token:a.customers[0].token,
+    body:{order_id:order.id,question:'Where is my order and why is it late?'}
+  });
+  assert.equal(response.status,200);
+  assert.equal(response.data.mode,'llm-tool-router');
+  assert.equal(response.data.fallback_reason,undefined);
+  assert.deepEqual(response.data.tools_used,supportToolNames);
+  assert.equal(response.data.status,'PICKED_UP');
+  assert.equal(response.data.payment_status,'PAID');
+  assert.equal(response.data.rider_location.lat,point.lat);
+  assert.equal(response.data.rider_location.lng,point.lng);
+  assert.ok(response.data.eta_minutes>0);
+  assert.equal(response.data.delay_reason,'IN_TRANSIT');
+  assert.match(response.data.answer,/Order status: PICKED_UP; payment status: PAID/);
+  assert.match(response.data.answer,/Rider location: 13\.025, 80\.235 \(online\)/);
+  assert.match(response.data.answer,/Estimated arrival: about \d+ minutes/);
+  assert.equal(provider.calls.length,2);
+  assert.deepEqual(provider.failures,[]);
+  assert.equal(provider.calls[0].path,'/v1/chat/completions');
+  assert.equal(provider.calls[0].headers.authorization,'Bearer mock-provider-key');
+  assert.equal(provider.calls[0].body.model,'mock-support-model');
+  assert.deepEqual(provider.calls[0].body.tools.map(tool=>tool.function.name),supportToolNames);
+  assert.equal(provider.calls[0].body.tool_choice,'required');
+  const followup=provider.calls[1].body;
+  assert.equal(followup.tools,undefined);
+  assert.equal(followup.messages.filter(message=>message.role==='tool').length,3);
+  assert.deepEqual(
+    followup.messages.filter(message=>message.role==='tool').map(message=>message.tool_call_id),
+    supportToolNames.map(name=>'call_'+name)
+  );
+  assert.ok(followup.messages.some(message=>message.role==='assistant'&&message.tool_calls?.length===3));
+});
+test('AI support rejects model summaries that contradict tool results',async t=>{
+  const provider=await mockProvider(t,(request,count)=>{
+    if(count===1)return {message:providerToolCallMessage(supportToolNames)};
+    const summary=summaryFromProviderRequest(request);
+    summary.status='DELIVERED';
+    summary.eta_minutes=0;
+    return {message:{role:'assistant',content:JSON.stringify(summary)}};
+  });
+  const f=await fixture(t,{aiApiKey:'mock-provider-key',aiBaseUrl:provider.baseUrl,aiModel:'mock-support-model'});
+  const a=await f.actors();const order=await f.create(a);
+  const response=await f.req('/api/support/ask',{
+    method:'POST',token:a.customers[0].token,
+    body:{order_id:order.id,question:'Is my order delivered?'}
+  });
+  assert.equal(response.status,200);
+  assert.equal(response.data.mode,'local-tool-router');
+  assert.equal(response.data.fallback_mode,'deterministic');
+  assert.equal(response.data.fallback_reason,'provider_summary_mismatch');
+  assert.equal(response.data.status,'PLACED');
+  assert.equal(response.data.eta_minutes,null);
+  assert.doesNotMatch(response.data.answer,/DELIVERED/);
+  assert.equal(response.data.tool_results.get_order_status.status,'PLACED');
+  assert.equal(provider.calls.length,2);
+  assert.deepEqual(provider.failures,[]);
+});
+test('AI support executes only model-selected tools and identifies unavailable facts',async t=>{
+  const provider=await mockProvider(t,(request,count)=>{
+    if(count===1)return {message:providerToolCallMessage(['get_order_status'])};
+    return {message:{role:'assistant',content:JSON.stringify(summaryFromProviderRequest(request))}};
+  });
+  const f=await fixture(t,{aiApiKey:'mock-provider-key',aiBaseUrl:provider.baseUrl,aiModel:'mock-support-model'});
+  const a=await f.actors();const order=await f.create(a);
+  f.system.dispatch.stop();
+  const originalGet=f.system.db.get.bind(f.system.db);
+  let delayToolQueries=0;
+  f.system.db.get=async(sql,...params)=>{
+    if(sql.includes("FROM offers WHERE order_id=$1 AND status='PENDING'")||
+       sql.includes("FROM offers WHERE order_id=$1 AND status='EXPIRED'"))delayToolQueries++;
+    return originalGet(sql,...params);
+  };
+  const response=await f.req('/api/support/ask',{
+    method:'POST',token:a.customers[0].token,
+    body:{order_id:order.id,question:'What is my order status?'}
+  });
+  assert.equal(response.status,200);
+  assert.equal(response.data.mode,'llm-tool-router');
+  assert.deepEqual(response.data.tools_used,['get_order_status']);
+  assert.deepEqual(Object.keys(response.data.tool_results),['get_order_status']);
+  assert.equal(response.data.status,'PLACED');
+  assert.equal(response.data.rider_location,null);
+  assert.equal(response.data.delay_reason,null);
+  assert.match(response.data.answer,/Rider location and ETA were not retrieved/);
+  assert.equal(delayToolQueries,0);
+  assert.equal(provider.calls.length,2);
+  assert.deepEqual(provider.failures,[]);
+  assert.equal(provider.calls[1].body.messages.filter(message=>message.role==='tool').length,1);
+});
+test('AI support enforces ownership before provider calls and reports deterministic provider fallback',async t=>{
+  const provider=await mockProvider(t,async()=>({status:503}));
+  const f=await fixture(t,{aiApiKey:'mock-provider-key',aiBaseUrl:provider.baseUrl,aiModel:'mock-support-model'});
+  const a=await f.actors(1,2,2);const order=await f.create(a);
+  const forbidden=await f.req('/api/support/ask',{
+    method:'POST',token:a.customers[1].token,
+    body:{order_id:order.id,question:'Where is my order?'}
+  });
+  assert.equal(forbidden.status,403);
+  assert.equal(provider.calls.length,0);
+  const response=await f.req('/api/support/ask',{
+    method:'POST',token:a.customers[0].token,
+    body:{order_id:order.id,question:'Where is my order?'}
+  });
+  assert.equal(response.status,200);
+  assert.equal(response.data.mode,'local-tool-router');
+  assert.equal(response.data.fallback_mode,'deterministic');
+  assert.equal(response.data.fallback_reason,'provider_http_error');
+  assert.deepEqual(response.data.tools_used,supportToolNames);
+  assert.deepEqual(Object.keys(response.data.tool_results),supportToolNames);
+  assert.equal(response.data.status,'PLACED');
+  assert.equal(response.data.delay_reason,'PAYMENT_PENDING');
+  assert.equal(provider.calls.length,1);
+  assert.deepEqual(provider.failures,[]);
+});
+test('AI-compatible provider configuration supports generic and legacy environment names',()=>{
+  assert.deepEqual(
+    (({aiApiKey,aiBaseUrl,aiModel})=>({aiApiKey,aiBaseUrl,aiModel}))(configFromEnv({
+      AI_API_KEY:'generic-key',AI_BASE_URL:'https://free-provider.example/v1',AI_MODEL:'free-model'
+    })),
+    {aiApiKey:'generic-key',aiBaseUrl:'https://free-provider.example/v1',aiModel:'free-model'}
+  );
+  assert.deepEqual(
+    (({aiApiKey,aiBaseUrl,aiModel})=>({aiApiKey,aiBaseUrl,aiModel}))(configFromEnv({
+      OPENAI_API_KEY:'legacy-key',OPENAI_BASE_URL:'https://legacy-provider.example/v1',OPENAI_MODEL:'legacy-model'
+    })),
+    {aiApiKey:'legacy-key',aiBaseUrl:'https://legacy-provider.example/v1',aiModel:'legacy-model'}
+  );
 });
 test('admin bootstrap persists across application restart and does not overwrite an existing password',async t=>{
   const database=new PGlite();

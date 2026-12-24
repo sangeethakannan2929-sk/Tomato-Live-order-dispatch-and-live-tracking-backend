@@ -12,7 +12,7 @@ A full-stack, queue-driven delivery system for the Tomato backend challenge. The
 - Durable asynchronous dispatch queue; nearest eligible rider; 30 second offer deadline; slot reservation and atomic acceptance.
 - Authenticated SSE with live rider position, status, and approximate ETA.
 - HMAC-SHA256 raw-body mock payment webhook and unique event ledger.
-- Real-data support tools, delay classification, optional OpenAI LLM tool routing and grounded deterministic response.
+- Real-data support tools, delay classification, configurable OpenAI-compatible tool calling and grounded deterministic fallback.
 - Customer, restaurant, rider and admin web workspaces; Leaflet map.
 - Integration tests, simulator, Swagger UI, Dockerfile; rate limiting bonus. A capacity-two rider can carry two deliveries, but route optimization and surge-aware assignment are not implemented.
 
@@ -172,7 +172,9 @@ Actual snapshot includes pickup/dropoff, server_time, updated_at and location al
 ```json
 {"order_id":"<order-id>","question":"Why is it late?"}
 ```
-Returns answer, actual status, ETA, delay_reason, delay classification, tools_used, mode and structured tool_results. Without order_id a customer gets their latest active order, or latest completed order if none active. No cross-customer access. Optional OPENAI_API_KEY enables real model function selection (`llm-tool-router`); no key or provider failure uses transparent `local-tool-router`. The three actual tools always execute: get_order_status, get_rider_location, classify_delay. The final answer is generated from those trusted outputs, not free-text model guesses. It must not claim external traffic information. See architecture for delay thresholds.
+Returns a grounded answer, order/payment status, rider location, ETA, delay classification, `tools_used`, `mode`, and structured `tool_results`. Without `order_id`, a customer gets their latest active order, or latest completed order if none is active. Customer ownership is checked before and after the provider request; tool arguments cannot select another order.
+
+An optional OpenAI-compatible Chat Completions provider is configured with `AI_API_KEY`, `AI_BASE_URL` (API root, default `https://api.openai.com/v1`), and `AI_MODEL`. Existing `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` names remain supported as fallbacks. The model selects allowlisted tools; only selected tools execute. Their `tool` messages are sent in a follow-up completion. The final model response must echo the tool facts exactly; the user-facing answer is rendered from the validated server-side tool results, so model prose cannot invent order facts. `mode` remains `llm-tool-router` on success and `local-tool-router` when using the deterministic fallback; fallback responses also include `fallback_mode: "deterministic"` and a `fallback_reason`. Provider keys are optional; some providers may charge for API usage. The ETA remains distance-based and must not imply traffic data.
 
 ## Testing and simulator
 
@@ -182,7 +184,7 @@ npm run simulate
 npm run simulate -- --orders 300 --riders 100
 ```
 
-Tests use isolated in-memory databases and accelerated expiry for timeout tests; production offer time is 30s. The integration suite covers: exact eval actor structure, role/ownership/validation, 20 parallel identical creates, payment signature and replay, READY outbox, 20 parallel accepts, capacity releases, cancel, nearest rider, offline exclusion, timeout reassignment, SSE ETA changes, support authorization, and 100-rider/300-order HTTP stress test.
+Tests use isolated in-memory databases and accelerated expiry for timeout tests; production offer time is 30s. The integration suite covers: exact eval actor structure, role/ownership/validation, 20 parallel identical creates, payment signature and replay, READY outbox, 20 parallel accepts, capacity releases, cancel, nearest rider, offline exclusion, timeout reassignment, SSE ETA changes, support authorization, provider-mocked tool-call/follow-up and fallback behavior, and 100-rider/300-order HTTP stress test.
 
 Simulator defaults to 200 orders and 100 riders. Run against a dedicated running instance with eval enabled. It posts moving locations, signs real mock webhook events, processes actual HTTP offers, confirms pickup/delivery, and checks unique assignment, max active capacity and final state. Use `--base https://your-host` to test deployment, `--delivery-ms 900` to set accelerated trip interval, `--lat` and `--lng` for another isolated area. Existing online actors may compete; use an isolated test DB. Never run this against a real production service without permission.
 

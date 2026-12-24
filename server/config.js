@@ -16,8 +16,9 @@ export function configFromEnv(env = process.env) {
     radiusKm: Number(env.DISPATCH_RADIUS_KM || 8),
     offerMs: 30000,
     offlineMs: 60000,
-    openaiKey: env.OPENAI_API_KEY,
-    openaiModel: env.OPENAI_MODEL || 'gpt-4.1-mini',
+    aiApiKey: env.AI_API_KEY || env.OPENAI_API_KEY,
+    aiBaseUrl: env.AI_BASE_URL || env.OPENAI_BASE_URL || 'https://api.openai.com/v1',
+    aiModel: env.AI_MODEL || env.OPENAI_MODEL || 'gpt-4.1-mini',
     adminEmail: env.ADMIN_EMAIL,
     adminPassword: env.ADMIN_PASSWORD
   };

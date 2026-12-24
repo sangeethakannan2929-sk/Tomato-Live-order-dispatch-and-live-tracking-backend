@@ -26,7 +26,16 @@ export const openapi={
       Order:{type:'object',required:['id','status','total'],properties:{id:{type:'string'},status:{type:'string',enum:['PLACED','ACCEPTED','READY','PICKED_UP','DELIVERED','CANCELLED']},total:{type:'number'},payment_status:{type:'string',enum:['PENDING','PAID']},rider_id:{type:'string',nullable:true},restaurant_id:{type:'string'},customer_id:{type:'string'},pickup:coords,dropoff:coords,created_at:{type:'string',format:'date-time'}}},
       Offer:{type:'object',required:['offer_id','order_id'],properties:{offer_id:{type:'string'},order_id:{type:'string'},expires_at:{type:'string',format:'date-time'}}},
       Tracking:{type:'object',properties:{type:{type:'string',example:'tracking'},order_id:{type:'string'},status:{type:'string'},rider_id:{type:'string',nullable:true},rider_location:{type:'object',nullable:true,properties:{lat:{type:'number'},lng:{type:'number'},online:{type:'boolean'},last_seen:{type:'string',format:'date-time'}}},eta_minutes:{type:'integer',nullable:true}}},
-      Support:{type:'object',required:['answer','status','delay_reason'],properties:{answer:{type:'string'},status:{type:'string'},delay_reason:{type:'string'},eta_minutes:{type:'integer',nullable:true},tools_used:{type:'array',items:{type:'string'}},mode:{type:'string'}}}
+      Support:{type:'object',required:['answer','order_id','tools_used','mode','tool_results'],properties:{
+        answer:{type:'string'},order_id:{type:'string'},status:{type:'string',nullable:true},
+        payment_status:{type:'string',enum:['PENDING','PAID'],nullable:true},
+        rider_location:{type:'object',nullable:true,properties:{lat:{type:'number'},lng:{type:'number'},online:{type:'boolean'},last_seen:{type:'string',format:'date-time'}}},
+        delay_reason:{type:'string',nullable:true},delay:{type:'object',nullable:true},
+        eta_minutes:{type:'integer',nullable:true},tools_used:{type:'array',items:{type:'string'}},
+        mode:{type:'string',enum:['llm-tool-router','local-tool-router']},
+        fallback_mode:{type:'string',enum:['deterministic']},fallback_reason:{type:'string'},
+        tool_results:{type:'object'}
+      }}
     }
   },
   paths:{

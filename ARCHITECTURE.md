@@ -82,7 +82,7 @@ ETA uses a Haversine distance approximation: air distance × 1.25 road factor / 
 
 ## Support and operations
 
-Allowed tools: get_order_status, get_rider_location, classify_delay. Every question is scoped to the authorized order. Optional OpenAI Chat Completions tool calling chooses approved tool names; identifiers never come from the model. The server rechecks ownership after model await, executes all required tools, and constructs factual response from their outputs. If no model key or provider error, use an explicit local tool router (same facts, no model call). This prioritizes evidence-grounded answers over fluent unsupported prose.
+Allowed tools: get_order_status, get_rider_location, classify_delay. Every question is scoped to the authorized order. An optional OpenAI-compatible Chat Completions provider selects only allowlisted tools with empty arguments; order identifiers never come from the model. The server rechecks ownership after the first provider call, executes only selected tools, and sends their `tool` results in a follow-up completion. The final response must exactly echo the available authoritative facts; the customer-facing answer is then rendered from those verified results rather than free-text model claims. If the key is absent or a provider/protocol/summary check fails, the response keeps the `local-tool-router` mode, sets `fallback_mode` to `deterministic`, and identifies the `fallback_reason`.
 
 Delay categories and thresholds are deliberately simple ops heuristics (not promised delivery SLAs):
 - PAYMENT_PENDING after 5 minutes;
